@@ -107,25 +107,25 @@ function errorResult(extra: Record<string, unknown>, text: string): string {
 describe("parseAuthFailure: organisation-disabled subscription access (#221)", () => {
   test("the CLI's typed notice is an auth failure and the reason keeps the admin advice", () => {
     const hit = parseAuthFailure(synthetic({ error: "oauth_org_not_allowed" }, ORG_DISABLED_TEXT));
-    expect(hit).toEqual({ reason: ORG_DISABLED_TEXT });
+    expect(hit).toEqual({ reason: ORG_DISABLED_TEXT, cause: "org_access_disabled" });
     expect(hit!.reason).toContain("ask your admin");
   });
 
   test("the terminal result, which carries no typed kind, is recognised from the wording", () => {
-    expect(parseAuthFailure(errorResult({}, ORG_DISABLED_TEXT))).toEqual({ reason: ORG_DISABLED_TEXT });
+    expect(parseAuthFailure(errorResult({}, ORG_DISABLED_TEXT))).toEqual({ reason: ORG_DISABLED_TEXT, cause: "org_access_disabled" });
     // The other error envelope the CLI uses for a failed turn.
     expect(
       parseAuthFailure(errorResult({ subtype: "error_during_execution", terminal_reason: undefined }, ORG_DISABLED_TEXT)),
-    ).toEqual({ reason: ORG_DISABLED_TEXT });
+    ).toEqual({ reason: ORG_DISABLED_TEXT, cause: "org_access_disabled" });
   });
 
   test("the wording is enough without the advice that follows it", () => {
     // No "API key", no "/login": the pre-filter has to know this wording itself.
-    expect(parseAuthFailure(errorResult({}, ORG_DISABLED_SHORT))).toEqual({ reason: ORG_DISABLED_SHORT });
-    expect(parseAuthFailure(synthetic({}, ORG_DISABLED_SHORT))).toEqual({ reason: ORG_DISABLED_SHORT });
+    expect(parseAuthFailure(errorResult({}, ORG_DISABLED_SHORT))).toEqual({ reason: ORG_DISABLED_SHORT, cause: "org_access_disabled" });
+    expect(parseAuthFailure(synthetic({}, ORG_DISABLED_SHORT))).toEqual({ reason: ORG_DISABLED_SHORT, cause: "org_access_disabled" });
     expect(
       parseAuthFailure(JSON.stringify({ type: "error", error: { message: ORG_DISABLED_SHORT } })),
-    ).toEqual({ reason: ORG_DISABLED_SHORT });
+    ).toEqual({ reason: ORG_DISABLED_SHORT, cause: "org_access_disabled" });
   });
 
   test("the British spelling and a renamed product still match", () => {
@@ -684,7 +684,12 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     const res = runShim(envFor(b, "claw2", { MC221_QUOTE: "1" }));
     expect(res.status).toBe(0);
     expect(res.stderr).toContain("auth recovered for claw2");
-    expect(readState(b.claw2State).credential).toEqual({ status: "ok", seenAt: expect.any(Number) });
+    // The success records which denial it ended, so a stale copy cannot return.
+    expect(readState(b.claw2State).credential).toEqual({
+      status: "ok",
+      seenAt: expect.any(Number),
+      liftedCauseAt: expect.any(Number),
+    });
   });
 
   test("a turn that was already running when the denial was recorded does not lift it", () => {
