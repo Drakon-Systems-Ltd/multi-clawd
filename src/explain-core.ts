@@ -8,6 +8,7 @@
  */
 import { DEFAULT_UTILIZATION_THRESHOLD, choosePoolAccount, poolStrategy, type PoolVerdict, type PoolStrategy } from "./health.js";
 import { decideStickySelection, type StickyEntry } from "./sticky.js";
+import { isSubscriptionAccessDisabledReason } from "./shim-core.js";
 import type { HistoryEvent } from "./history.js";
 import { describeSpreadPick, describeWindow, spreadStatsFromHistory, spreadWindowMs, withSpreadStats } from "./spread.js";
 
@@ -323,7 +324,12 @@ export function renderExplanation(model: ExplainModel): string {
     const nowMs = model.nowMs ?? Date.now();
     lines.push("RIGHT NOW");
     for (const h of model.health) {
-      const word = VERDICT_WORDS[h.verdict] ?? h.verdict;
+      // #221: "until it is re-authenticated" is wrong for the one rejected
+      // login that signing in again cannot fix; its detail names the remedy.
+      const word =
+        h.verdict === "credential_failed" && isSubscriptionAccessDisabledReason(h.detail)
+          ? "LOGIN REJECTED — excluded from the pool; logging in again will not fix this"
+          : (VERDICT_WORDS[h.verdict] ?? h.verdict);
       lines.push(`  ${h.id}: ${model.accounts.find((a) => a.id === h.id)?.disabled ? "disabled by operator" : word}${h.detail ? ` — ${h.detail}` : ""}`);
       lines.push(
         `      usage: ${h.usage?.length ? renderUsageLine(h.usage, nowMs) : "no live telemetry"}`,

@@ -637,12 +637,11 @@ dimension:
   than an admin's setting; and only the past-due *wording* is left
   unclassified, not every past-due account. Either way the account is
   refused and signing in again does not change that, so this one cause gets
-  its own remedy text: the account's health reason (shown by `explain`) and
-  the per-account alert say that logging in again will not fix it and name
-  `multi-clawd doctor --probe` as the proof once access is back, instead of
-  the login command. (`explain`'s one-line verdict heading and `doctor`'s own
-  credential line are shared by every rejected login and still mention
-  re-authentication beside that reason.) The record
+  its own remedy text: the account's health reason, `explain`'s verdict line,
+  `doctor`'s credential line, the per-account alert and the every-account
+  hard error (when every member is refused this way) say that logging in
+  again will not fix it and name `multi-clawd doctor --probe` as the proof
+  once access is back, instead of the login command. The record
   behaves like any other credential failure otherwise. `multi-clawd login`
   still clears it (the sign-in itself succeeds), after which the next turn is
   refused and recorded again; and after access is restored the account comes

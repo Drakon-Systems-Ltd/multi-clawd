@@ -1706,9 +1706,15 @@ export function registerPoolBackend(
       const detail = verdicts
         .map((v) => `${v.id} (${v.health.reason ?? "credential rejected"})`)
         .join("; ");
+      // #221: when every member carries the subscription-access refusal there
+      // is no login to redo, and each member's own reason names the remedy.
+      const noLoginFix = verdicts.every((v) => credentialFixHint(v.id, v.health.reason) === "");
       const text =
         `pool ${poolId}: every account's login is rejected by the Claude CLI — ` +
-        `re-authenticate with \`multi-clawd login <account>\`. ${detail}`;
+        (noLoginFix
+          ? "logging in again will not fix this"
+          : "re-authenticate with `multi-clawd login <account>`") +
+        `. ${detail}`;
       logger.error(`[multi-clawd] ${text}`);
       raiseAlert({ key: `pool-credentials:${poolId}`, severity: "error", text });
       // Sticky state describes quota rotation; a credential outage must not

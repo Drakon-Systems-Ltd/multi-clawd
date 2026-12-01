@@ -496,12 +496,21 @@ for (const account of accounts) {
   if (recorded?.status === "failed") {
     const ageMin = Math.max(0, Math.round((Date.now() - recorded.seenAt) / 60000));
     const age = ageMin < 90 ? `${ageMin}m` : `${Math.round(ageMin / 60)}h`;
+    // #221: signing in again cannot fix a subscription-access refusal. The
+    // pattern is the one in src/shim-core.ts (ORG_ACCESS_DISABLED_RE), kept
+    // here as a literal so doctor does not depend on a newer dist export.
+    const accessDisabled =
+      typeof recorded.reason === "string" &&
+      /organi[sz]ation has disabled .{0,40}subscription access/i.test(recorded.reason);
     bad(
       `${account.id}: the Claude CLI rejected this login ${age} ago${
         recorded.reason ? ` (${recorded.reason})` : ""
       } and no successful turn has been seen since — ` +
-        `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
-        `\`multi-clawd doctor --probe\``,
+        (accessDisabled
+          ? "logging in again will not fix this; once access is enabled for the account, prove it with " +
+            "`multi-clawd doctor --probe`"
+          : `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
+            `\`multi-clawd doctor --probe\``),
     );
   } else if (account.oauthTokenRef) {
     warn(`${account.id}: oauthTokenRef — validated by the gateway's async probe, not doctor`);

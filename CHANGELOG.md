@@ -13,7 +13,7 @@ versioning from v1.0.
   access for Claude Code" refusal was forwarded with nothing recorded, so every
   launch picked the same account again. It is now recorded as a credential
   failure: the account is left out of selection and the next launch goes to a
-  healthy sibling. The account's health reason and its alert show the CLI's own
+  healthy sibling. `explain`, `doctor` and the account's alert show the CLI's own
   advice and say that logging in again will not fix it, instead of naming the
   login command; once access is back, `multi-clawd doctor --probe` proves it. The
   refused turn is forwarded to the host unchanged, as for any other auth
