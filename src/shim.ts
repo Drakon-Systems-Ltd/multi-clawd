@@ -50,6 +50,7 @@ import {
   clearModelRejection,
   createForwardWriter,
   createLineScanner,
+  isOrgAccessDenial,
   limitFamilyFor,
   parseAuthFailure,
   parseBillingRefusal,
@@ -361,6 +362,9 @@ function guessLimitResetsAt(): number | undefined {
  * recorded exclusion and the decision NOT to write a success-clear at exit.
  */
 let sawAuthFailure = false;
+// When this shim started (#221): a success only lifts an organisation denial
+// that was recorded BEFORE the launch that succeeded.
+const shimStartedAt = Date.now();
 
 /**
  * Whether this launch was refused for billing (#126). Drives the recorded
@@ -420,7 +424,7 @@ function observeLine(line: string): void {
     const authFailure = parseAuthFailure(line);
     if (authFailure && !sawAuthFailure) {
       sawAuthFailure = true;
-      state = recordCredentialFailure(state, authFailure.reason, Date.now());
+      state = recordCredentialFailure(state, authFailure.reason, Date.now(), authFailure.cause);
       persistState();
       process.stderr.write(
         `[multi-clawd shim] auth failure recorded for ${accountId}: ${authFailure.reason}\n`,
@@ -804,7 +808,15 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 function clearRecordedAuthFailureOnSuccess(): void {
   if (!stateFile || sawAuthFailure) return;
   try {
-    if (readPersistedState()?.credential?.status !== "failed") return;
+    const recorded = readPersistedState()?.credential;
+    if (recorded?.status !== "failed") return;
+    // #221: an organisation denial holds the whole pool, so the evidence
+    // that lifts it is stricter than for a dead login. A clean exit is not
+    // enough — the CLI can exit 0 having delivered a refusal as its result —
+    // and neither is a launch that was already running when the denial was
+    // recorded, whose answer may predate it. It takes a real, non-error
+    // result from a launch started after the denial.
+    if (isOrgAccessDenial(recorded) && (!sawSuccessResult || recorded.seenAt > shimStartedAt)) return;
     state = clearCredentialFailure(state, Date.now());
     persistState();
     process.stderr.write(

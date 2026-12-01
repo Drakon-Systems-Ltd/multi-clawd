@@ -623,32 +623,49 @@ dimension:
   match: a rotation that resumes a CLI session living in the previous account's
   config dir fails that way, and benching the account just rotated *to* would
   be exactly backwards.
-- **Disabled subscription access is a refused login (#221).** The CLI's
+- **Disabled subscription access stops the pool (#221).** The CLI's
   "Your organization has disabled Claude subscription access for Claude Code"
-  (wording from the public 2.1.333 build) means the account cannot serve any
-  model until that is changed outside the pool, so it is recorded as a
-  credential failure and the next launch goes to a sibling. It is matched by
-  wording, with the organisation as the subject, because the typed kind on
-  the notice (`oauth_org_not_allowed`) is also used with other texts and the
-  terminal result carries no kind. If a later build rewords it, the refusal
-  is forwarded unrecorded, as it was before. Two limits on what the wording
-  proves: it is that build's default text for the kind, printed whenever the
-  plan is not known to be Pro or Max, so the cause may be something other
-  than an admin's setting; and only the past-due *wording* is left
-  unclassified, not every past-due account. Either way the account is
-  refused and signing in again does not change that, so this one cause gets
-  its own remedy text: the account's health reason, `explain`'s verdict line,
-  `doctor`'s credential line, the per-account alert and the every-account
-  hard error (when every member is refused this way) say that logging in
-  again will not fix it and name `multi-clawd doctor --probe` as the proof
-  once access is back, instead of the login command. The record
-  behaves like any other credential failure otherwise. `multi-clawd login`
-  still clears it (the sign-in itself succeeds), after which the next turn is
-  refused and recorded again; and after access is restored the account comes
-  back on a successful turn — `doctor --probe`, or the re-test selection makes
-  when no proven account can serve — not on a timer. As with every auth
-  failure the turn itself is not retried in the shim: the stream and exit
-  code reach the host unchanged and the host's chain decides.
+  (wording from the public 2.1.333 build) is matched by wording, with the
+  organisation as the subject, because the typed kind on the notice
+  (`oauth_org_not_allowed`) is also used with other texts and the terminal
+  result carries no kind. If a later build rewords it, the refusal is
+  forwarded unrecorded, as it was before. The wording is that build's default
+  text for the kind, printed whenever the plan is not known to be Pro or Max,
+  so it does not prove an administrator's decision — and it cannot rule one
+  out. The pool therefore does not work around it:
+  - *Recorded with its cause.* The shim stores the credential failure with
+    `cause: "org_access_disabled"`, decided on the CLI's full text. Readers
+    use the stored cause, not the capped `reason` excerpt, so a long prefix
+    cannot turn the record into an ordinary dead login. A later failure on
+    the same account (an expired session, the login probe's re-stamp) keeps
+    the cause; only an observed success ends it.
+  - *No expiry.* The record has no hard-exclusion window and never becomes
+    `credential_unverified`, so the pool never spends a launch re-testing
+    the account on its own.
+  - *The pool stops.* While any enabled member carries the cause, the pool's
+    `prepareExecution` raises the `pool-held:<pool>` error alert and throws
+    before it selects: no sibling is chosen, no sticky entry or rotation is
+    written, on the launch after the refusal and on every later one. The
+    refused turn itself is forwarded to the host unchanged and is not
+    retried in-turn, as for any auth failure. Sessions already running are
+    not touched. The direct-route loop likewise leaves the `anthropic`
+    profile order as it is. The heartbeat re-reads member state, so the
+    alert appears without waiting for a refused launch and ends when the
+    cause does.
+  - *What lifts it.* A real, non-error result from a launch on that account
+    started after the denial was recorded — in practice
+    `multi-clawd doctor --probe`, once the organisation's admin has enabled
+    access. `multi-clawd login` does not: a sign-in succeeding says nothing
+    about the organisation's setting. Time does not. The operator can also
+    take the account out of the pool (`pool.accounts[].disabled: true`),
+    which is their decision to make and not one the pool makes for them.
+  - *What it does not cover.* An account's own backend (`<account>/…` in the
+    host's chain) is an explicit route the operator configured and is not
+    held. An in-turn hop from another account for a limit never lands on a
+    denied account. Only the past-due *wording* under the same kind is left
+    unclassified, not every past-due account.
+  `explain`, `doctor`, `login` and the alert all say that logging in again
+  does not lift it and name the admin and `doctor --probe`.
 - **Credential health persists beside the windows**, in the same per-account
   state file, with the same newer-`seenAt`-wins merge. Clearing writes an
   explicit `ok` record rather than deleting the field — a deletion would lose
@@ -726,8 +743,9 @@ the in-turn retry never fired.
   subscription is reported under `oauth_org_not_allowed`, a kind the CLI also
   uses for an organisation that disabled subscription access — the two differ
   only by wording, so the kind is never matched and the past-due case is not
-  classified. The organisation wording is recognised as a credential failure
-  (#221, under "Credential health" above). `api_error: "model_requires_usage_credits"`
+  classified. The organisation wording is recorded as a credential failure
+  that stops the pool rather than rotating it (#221, under "Credential
+  health" above). `api_error: "model_requires_usage_credits"`
   (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
   refusal — a limit, not an account fault — and stays on the limit/transient
   paths.

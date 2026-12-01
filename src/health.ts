@@ -20,7 +20,7 @@
  *   limit everywhere runs out of the fullest account last, not first (#93).
  */
 import {
-  isSubscriptionAccessDisabledReason,
+  isOrgAccessDenial,
   modelWindowApplies,
   modelWindowKey,
   type AccountHealthState,
@@ -64,6 +64,14 @@ export interface AccountHealth {
    * to the owner (#14). The caller surfaces this as an operator alert.
    */
   overageAdvisory?: string;
+  /**
+   * Set when the account's organisation has disabled Claude subscription
+   * access for Claude Code (#221). Always with `credential_failed`, and it
+   * never softens with age. A pool that has such a member launches nothing:
+   * choosing a sibling would work around a restriction the organisation may
+   * have set on purpose (see `orgAccessDeniedMembers`).
+   */
+  orgAccessDenied?: true;
 }
 
 export interface HealthOptions {
@@ -354,16 +362,27 @@ export function credentialFailureFor(
   const age = Math.max(0, nowMs - credential.seenAt);
   const ageText = age < 90 * 60000 ? `${Math.round(age / 60000)}m` : `${Math.round(age / 3600000)}h`;
   const detail = credential.reason ? `: ${credential.reason}` : "";
-  // #221: logging in again does nothing for a subscription-access refusal, so
-  // the remedy named here must not send the operator to do it.
-  const accessDisabled = isSubscriptionAccessDisabledReason(credential.reason);
+  // #221: an organisation denial is decided before the age is looked at. It
+  // has no hard-exclusion window and no "unverified" stage: nothing the pool
+  // can observe on its own says the organisation changed its mind, and the
+  // re-test that `credential_unverified` invites is exactly the automatic
+  // launch this cause must not get. No `resumeAt`: there is no time at which
+  // it ends.
+  if (isOrgAccessDenial(credential)) {
+    return {
+      verdict: "credential_failed",
+      observedAt: credential.seenAt,
+      orgAccessDenied: true,
+      reason:
+        `the Claude CLI reported ${ageText} ago that this account's organization has disabled ` +
+        `Claude subscription access for Claude Code${detail} — ${ORG_ACCESS_DENIED_REMEDY}`,
+    };
+  }
   if (age <= CREDENTIAL_FAILED_TTL_MS) {
     return {
       verdict: "credential_failed",
       resumeAt: credential.seenAt + CREDENTIAL_FAILED_TTL_MS,
-      reason:
-        `login rejected by the Claude CLI ${ageText} ago${detail} — ` +
-        (accessDisabled ? SUBSCRIPTION_ACCESS_REMEDY : "re-authenticate this account"),
+      reason: `login rejected by the Claude CLI ${ageText} ago${detail} — re-authenticate this account`,
     };
   }
   // Past the hard exclusion, but nothing has shown the login works again: the
@@ -373,29 +392,30 @@ export function credentialFailureFor(
     observedAt: credential.seenAt,
     reason:
       `login rejected by the Claude CLI ${ageText} ago${detail} and not proven since — ` +
-      (accessDisabled
-        ? SUBSCRIPTION_ACCESS_REMEDY
-        : `re-authenticate, or prove it with \`multi-clawd doctor --probe\``),
+      `re-authenticate, or prove it with \`multi-clawd doctor --probe\``,
   };
 }
 
-/** What to do about a subscription-access refusal (#221). Never "log in again". */
-const SUBSCRIPTION_ACCESS_REMEDY =
-  "logging in again will not fix this; once access is enabled for the account, " +
-  "prove it with `multi-clawd doctor --probe`";
+/**
+ * What to do about an organisation denial (#221). Never "log in again", and
+ * never a promise that the pool will carry on by itself.
+ */
+export const ORG_ACCESS_DENIED_REMEDY =
+  "ask the organization's admin to enable access, then prove it with `multi-clawd doctor --probe`; " +
+  "logging in again does not lift this";
 
 /**
- * The closing sentence of an alert about one account's rejected login, with
- * its leading space, or nothing. `healthReason` is that account's
- * `AccountHealth.reason`, which carries the recorded failure text. The usual
- * fix is to log in again. A subscription-access refusal (#221) is the
- * exception: its reason already names the remedy, and adding the login
- * command would have the operator sign in, un-bench the account and lose the
- * next turn to the same refusal.
+ * The members whose organisation has disabled subscription access (#221), in
+ * pool order. Non-empty means the pool is HELD: the launch path raises an
+ * alert and throws instead of selecting, and the direct-route loop leaves the
+ * profile order alone. Kept apart from `choosePoolAccount` on purpose — that
+ * function answers "who is healthiest", and the hold is the decision not to
+ * ask.
  */
-export function credentialFixHint(accountId: string, healthReason: string | undefined): string {
-  if (isSubscriptionAccessDisabledReason(healthReason)) return "";
-  return ` Fix with \`multi-clawd login ${accountId}\`.`;
+export function orgAccessDeniedMembers<T extends { health: Pick<AccountHealth, "orgAccessDenied"> }>(
+  members: readonly T[],
+): T[] {
+  return members.filter((m) => m.health.orgAccessDenied === true);
 }
 
 /**

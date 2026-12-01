@@ -1,11 +1,13 @@
 /**
  * #221 wiring: what a pooled launch and the operator alert actually do once an
- * account carries the subscription-access refusal. Drives `registerPoolBackend`
+ * account carries the subscription-access refusal. The pool STOPS: it does
+ * not choose a sibling, on the launch after the refusal or on any later one,
+ * and it tells the operator. Drives `registerPoolBackend`
  * with real state files, like pool-selection.test.ts, so the assertions are on
  * the account a turn would launch on and on the alert text an operator (or an
  * agent reading the heartbeat) would act on.
  */
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
@@ -18,21 +20,40 @@ vi.mock("node:os", async (importOriginal) => {
   return { ...actual, homedir: () => home.dir, default: { ...actual, homedir: () => home.dir } };
 });
 
-const { registerPoolBackend, healthStateFile, pendingOperatorAlerts } = await import("../src/index.js");
-const { parseAuthFailure } = await import("../src/shim-core.js");
+const { registerPoolBackend, healthStateFile, pendingOperatorAlerts, clearAccountCredentialFailure } = await import(
+  "../src/index.js"
+);
+const { mergeHealthStates, parseAuthFailure, parseStoredState, recordCredentialFailure } = await import(
+  "../src/shim-core.js"
+);
 
 const ORG_DISABLED_TEXT =
   "Your organization has disabled Claude subscription access for Claude Code · " +
   "Use an Anthropic API key instead, or ask your admin to enable access";
 const SESSION_EXPIRED = "Failed to authenticate: OAuth session expired and could not be refreshed";
 
-/** The reason exactly as the shim would record it from the CLI's terminal result. */
-function recordedReason(text: string): string {
+/**
+ * The credential record exactly as the shim would write it from the CLI's
+ * terminal result: parsed, recorded, serialised and read back, so the fixture
+ * is what a later process finds on disk and not a hand-built object.
+ */
+function recorded(text: string, seenAt: number): Record<string, unknown> {
   const hit = parseAuthFailure(
     JSON.stringify({ type: "result", subtype: "success", is_error: true, terminal_reason: "api_error", result: text }),
   );
   if (!hit) throw new Error(`not recognised as an auth failure: ${text}`);
-  return hit.reason;
+  const state = recordCredentialFailure({ accountId: "fixture", windows: {} }, hit.reason, seenAt, hit.cause);
+  return parseStoredState(JSON.stringify(state))!.credential as unknown as Record<string, unknown>;
+}
+
+function readCredential(accountId: string): Record<string, unknown> | undefined {
+  return (JSON.parse(readFileSync(healthStateFile(accountId), "utf8")) as { credential?: Record<string, unknown> }).credential;
+}
+
+/** The files in the throwaway state directory, to prove a refused launch moved no sticky entry and journalled nothing. */
+function stateFiles(): string[] {
+  const dir = join(healthStateFile("x"), "..");
+  return existsSync(dir) ? readdirSync(dir).sort() : [];
 }
 
 function writeState(accountId: string, credential?: Record<string, unknown>): void {
@@ -60,7 +81,13 @@ function writeState(accountId: string, credential?: Record<string, unknown>): vo
   );
 }
 
-async function launchAccount(): Promise<string | undefined> {
+type Account = { id: string; configDir: string; disabled?: boolean };
+const TWO: Account[] = [
+  { id: "claw1", configDir: "/tmp/claw1-login" },
+  { id: "claw2", configDir: "/tmp/claw2-login" },
+];
+
+async function launchAccount(accounts: Account[] = TWO): Promise<string | undefined> {
   let backend: { id?: string; prepareExecution?: unknown } | undefined;
   const api = {
     logger: { info: () => {}, warn: () => {}, error: () => {} },
@@ -71,17 +98,26 @@ async function launchAccount(): Promise<string | undefined> {
   } as never;
   registerPoolBackend(
     api,
-    { id: "clawd", accounts: ["claw1", "claw2"] },
-    [
-      { id: "claw1", configDir: "/tmp/claw1-login" },
-      { id: "claw2", configDir: "/tmp/claw2-login" },
-    ],
-    new Set(["claw1", "claw2"]),
+    { id: "clawd", accounts: accounts.map((a) => a.id) },
+    accounts as never,
+    new Set(accounts.map((a) => a.id)),
   );
   if (!backend?.prepareExecution) throw new Error("pool backend did not register");
   const prepare = backend.prepareExecution as (ctx: Record<string, unknown>) => Promise<{ env: Record<string, string> }>;
   const { env } = await prepare({ modelId: "clawd/claude-opus-5", workspaceDir: "/tmp/ws" });
   return env.MULTI_CLAWD_ACCOUNT_ID;
+}
+
+/** The launch outcome as one value: the account it would run on, or the error it stopped with. */
+async function launchOutcome(accounts: Account[] = TWO): Promise<{ account?: string; error?: string }> {
+  return launchAccount(accounts).then(
+    (account) => ({ account }),
+    (err: unknown) => ({ error: String(err) }),
+  );
+}
+
+function heldAlerts(): string[] {
+  return (pendingOperatorAlerts(Date.now()) ?? "").split("\n").filter((l) => l.includes("pool clawd: stopped"));
 }
 
 beforeEach(() => {
@@ -101,86 +137,207 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe("pooled launch and alert for a subscription-access refusal (#221)", () => {
-  test("the launch goes to the healthy sibling and the alert does not send the operator to log in", async () => {
-    writeState("claw1", { status: "failed", reason: recordedReason(ORG_DISABLED_TEXT), seenAt: Date.now() - 60_000 });
+describe("a pool with an organisation-denied member stops and notifies (#221)", () => {
+  test("the launch after the refusal does not go to the healthy sibling: it stops, and says why", async () => {
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
     writeState("claw2");
-    expect(await launchAccount()).toBe("claw2");
+    const claw2Before = readFileSync(healthStateFile("claw2"), "utf8");
 
-    const alerts = pendingOperatorAlerts(Date.now()) ?? "";
-    expect(alerts).toMatch(/account "claw1" is excluded/);
-    expect(alerts).toContain("ask your admin to enable access");
-    expect(alerts).toContain("logging in again will not fix this");
-    expect(alerts).not.toContain("multi-clawd login");
-    expect(alerts).not.toContain("re-authenticate");
+    const outcome = await launchOutcome();
+    expect(outcome.account).toBeUndefined();
+    expect(outcome.error).toContain("pool clawd: stopped");
+    expect(outcome.error).toContain('account "claw1"');
+    expect(outcome.error).toContain("organization has disabled Claude subscription access for Claude Code");
+    expect(outcome.error).toContain("The pool will not route to another account on its own while this stands.");
+    expect(outcome.error).toContain("ask the organization's admin to enable access, then prove it with `multi-clawd doctor --probe`");
+    expect(outcome.error).toContain("logging in again does not lift this");
+    expect(outcome.error).not.toContain("multi-clawd login");
+    expect(outcome.error).not.toContain("re-authenticate");
+
+    // Nothing was written by the refused launch: no sticky entry, no rotation
+    // journal, and the sibling's record is byte for byte what it was.
+    expect(stateFiles().filter((f) => /sticky|history/.test(f))).toEqual([]);
+    expect(readFileSync(healthStateFile("claw2"), "utf8")).toBe(claw2Before);
+
+    const alerts = heldAlerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain("ERROR");
+    expect(alerts[0]).toContain('account "claw1"');
+    expect(alerts[0]).toContain("multi-clawd doctor --probe");
+    expect(alerts[0]).not.toContain("multi-clawd login");
+    // Not announced as an ordinary benched login either: there is no
+    // "excluded, the rest carries on" line for it.
+    expect(pendingOperatorAlerts(Date.now()) ?? "").not.toMatch(/account "claw1" is (excluded|unproven)/);
   });
 
-  test("past the hard exclusion it is still not chosen over the sibling, and still no login advice", async () => {
-    writeState("claw1", {
-      status: "failed",
-      reason: recordedReason(ORG_DISABLED_TEXT),
-      seenAt: Date.now() - 16 * 60 * 1000,
-    });
+  test("it stops whichever member is denied, home or not", async () => {
+    writeState("claw1");
+    writeState("claw2", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    const outcome = await launchOutcome();
+    expect(outcome.account).toBeUndefined();
+    expect(outcome.error).toContain("pool clawd: stopped");
+    expect(outcome.error).toContain('account "claw2"');
+  });
+
+  test("every later launch stops too: the denial does not soften with age", async () => {
+    for (const age of [14 * 60_000, 16 * 60_000, 7 * 3600_000, 30 * 24 * 3600_000]) {
+      writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - age));
+      writeState("claw2");
+      for (let launch = 0; launch < 3; launch++) {
+        const outcome = await launchOutcome();
+        expect(outcome.account, `age ${age}, launch ${launch}`).toBeUndefined();
+        expect(outcome.error).toContain("pool clawd: stopped");
+      }
+      // Never the re-test wording of an ordinary rejected login past its TTL.
+      expect(pendingOperatorAlerts(Date.now()) ?? "").not.toContain("unproven");
+    }
+  });
+
+  test("a refusal whose wording sits past the stored excerpt still stops the pool", async () => {
+    const long = `${"Request refused by policy gateway. ".repeat(8)}${ORG_DISABLED_TEXT}`;
+    const credential = recorded(long, Date.now() - 20 * 60_000);
+    // The excerpt lost the wording; the stored cause is what carries it.
+    expect(String(credential.reason)).not.toMatch(/has disabled/);
+    expect(credential.cause).toBe("org_access_disabled");
+    writeState("claw1", credential);
     writeState("claw2");
-    expect(await launchAccount()).toBe("claw2");
-
-    const alerts = pendingOperatorAlerts(Date.now()) ?? "";
-    expect(alerts).toMatch(/account "claw1" is unproven/);
-    expect(alerts).toContain("multi-clawd doctor --probe");
-    expect(alerts).not.toContain("multi-clawd login");
-    expect(alerts).not.toContain("re-authenticate");
+    const outcome = await launchOutcome();
+    expect(outcome.account).toBeUndefined();
+    expect(outcome.error).toContain("pool clawd: stopped");
   });
 
-  test("with every account refused this way, the hard error does not name the login command", async () => {
-    const credential = { status: "failed", reason: recordedReason(ORG_DISABLED_TEXT), seenAt: Date.now() - 60_000 };
+  test("a record carrying only the wording, without the stored cause, stops the pool as well", async () => {
+    writeState("claw1", { status: "failed", reason: ORG_DISABLED_TEXT, seenAt: Date.now() - 3 * 3600_000 });
+    writeState("claw2");
+    expect((await launchOutcome()).error).toContain("pool clawd: stopped");
+  });
+
+  test("a later ordinary failure on the same account does not replace the denial", async () => {
+    const t0 = Date.now() - 2 * 3600_000;
+    const onDisk = { accountId: "claw1", windows: {}, credential: recorded(ORG_DISABLED_TEXT, t0) } as never;
+    // Recorded on top of the state a process already holds (the login probe)…
+    const restamped = recordCredentialFailure(onDisk, "login probe found no credential", t0 + 60_000);
+    expect(restamped.credential).toMatchObject({ status: "failed", cause: "org_access_disabled" });
+    // …and merged from a process that never saw the denial (another shim).
+    const fresh = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000);
+    expect(fresh.credential?.cause).toBeUndefined();
+    const merged = mergeHealthStates(onDisk, fresh);
+    expect(merged.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: t0 + 120_000 });
+
+    writeState("claw1", merged.credential as never);
+    writeState("claw2");
+    expect((await launchOutcome()).error).toContain("pool clawd: stopped");
+  });
+
+  test("a denial held only in a process's memory does not come back over a newer record on disk", () => {
+    const t0 = Date.now() - 3600_000;
+    const stale = { accountId: "claw1", windows: {}, credential: recorded(ORG_DISABLED_TEXT, t0) } as never;
+    const cleared = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: t0 + 60_000 } } as never;
+    expect(mergeHealthStates(cleared, stale).credential).toEqual({ status: "ok", seenAt: t0 + 60_000 });
+    const laterFailure = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000);
+    expect(mergeHealthStates(laterFailure, stale).credential?.cause).toBeUndefined();
+  });
+
+  test("`multi-clawd login` does not lift it; an ordinary dead login is still cleared by it", async () => {
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    writeState("claw2");
+    expect(clearAccountCredentialFailure("claw1")).toBe(false);
+    expect(readCredential("claw1")).toMatchObject({ status: "failed", cause: "org_access_disabled" });
+    expect((await launchOutcome()).error).toContain("pool clawd: stopped");
+
+    writeState("claw2", recorded(SESSION_EXPIRED, Date.now() - 60_000));
+    expect(clearAccountCredentialFailure("claw2")).toBe(true);
+    expect(readCredential("claw2")?.status).toBe("ok");
+  });
+
+  test("the alert is raised from the recorded state alone, before any further launch, and ends with the denial", async () => {
+    // Register the pool with both members healthy, as a running gateway has.
+    writeState("claw1");
+    writeState("claw2");
+    expect(await launchAccount()).toBe("claw1");
+    expect(heldAlerts()).toEqual([]);
+
+    // The shim records the refusal during a turn; no pooled launch follows.
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 1000));
+    const alerts = heldAlerts();
+    expect(alerts).toHaveLength(1);
+    expect(alerts[0]).toContain('account "claw1"');
+
+    // A successful turn on the account (the operator's `doctor --probe`)
+    // writes an "ok" record. The alert ends and the pool serves again, from
+    // home, with nothing left over from the hold.
+    writeState("claw1", { status: "ok", seenAt: Date.now() });
+    expect(heldAlerts()).toEqual([]);
+    expect(await launchAccount()).toBe("claw1");
+    expect(heldAlerts()).toEqual([]);
+  });
+
+  test("an account the operator took out of the pool does not hold it", async () => {
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    writeState("claw2");
+    const accounts: Account[] = [{ ...TWO[0], disabled: true }, TWO[1]];
+    expect(await launchAccount(accounts)).toBe("claw2");
+    expect(heldAlerts()).toEqual([]);
+  });
+
+  test("with every account denied the pool stops the same way and never names the login command", async () => {
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    writeState("claw2", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    const outcome = await launchOutcome();
+    expect(outcome.error).toContain("pool clawd: stopped");
+    expect(outcome.error).toContain('account "claw1"');
+    expect(outcome.error).toContain('account "claw2"');
+    expect(outcome.error).not.toContain("multi-clawd login");
+    expect(heldAlerts()).toHaveLength(1);
+  });
+
+  test("a denied account beside a dead login: the pool stops for the denial", async () => {
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
+    writeState("claw2", recorded(SESSION_EXPIRED, Date.now() - 60_000));
+    const outcome = await launchOutcome();
+    expect(outcome.error).toContain("pool clawd: stopped");
+    expect(outcome.error).toContain('account "claw1"');
+    expect(outcome.error).not.toContain("every account's login is rejected");
+  });
+});
+
+describe("pools without a denied member behave as they did (#221)", () => {
+  test("a healthy pool launches on its home account and raises nothing", async () => {
+    writeState("claw1");
+    writeState("claw2");
+    expect(await launchAccount()).toBe("claw1");
+    expect(pendingOperatorAlerts(Date.now()) ?? "").not.toContain("stopped");
+  });
+
+  test("an ordinary rejected login is benched, the sibling serves, and the login advice is unchanged", async () => {
+    const credential = recorded(SESSION_EXPIRED, Date.now() - 60_000);
+    expect(credential.cause).toBeUndefined();
     writeState("claw1", credential);
-    writeState("claw2", credential);
-    const error = await launchAccount().then(
-      () => undefined,
-      (err: unknown) => String(err),
-    );
-    expect(error).toContain("every account's login is rejected by the Claude CLI — logging in again will not fix this.");
-    expect(error).not.toContain("multi-clawd login");
-    // The alert raised for it, read on its own line: other alerts in this
-    // module's state belong to other tests.
-    const raised = (pendingOperatorAlerts(Date.now()) ?? "").split("\n").filter((l) => l.includes("every account's login"));
-    expect(raised).toHaveLength(1);
-    expect(raised[0]).not.toContain("multi-clawd login");
-  });
-
-  test("with a dead login beside it, the hard error still names the login command", async () => {
-    writeState("claw1", { status: "failed", reason: recordedReason(ORG_DISABLED_TEXT), seenAt: Date.now() - 60_000 });
-    writeState("claw2", { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 });
-    const error = await launchAccount().then(
-      () => undefined,
-      (err: unknown) => String(err),
-    );
-    // Only the account a login can fix is named for it.
-    expect(error).toContain("re-authenticate claw2 with `multi-clawd login <account>`");
-    expect(error).not.toContain("re-authenticate with `multi-clawd login <account>`");
-    expect(error).toContain("logging in again will not fix this; once access is enabled for the account");
-  });
-
-  test("with every account an ordinary dead login, the hard error is worded as it always was", async () => {
-    const credential = { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 };
-    writeState("claw1", credential);
-    writeState("claw2", credential);
-    const error = await launchAccount().then(
-      () => undefined,
-      (err: unknown) => String(err),
-    );
-    expect(error).toContain(
-      "every account's login is rejected by the Claude CLI — re-authenticate with `multi-clawd login <account>`.",
-    );
-  });
-
-  test("an ordinary rejected login keeps the login advice it always had", async () => {
-    writeState("claw1", { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 });
     writeState("claw2");
     expect(await launchAccount()).toBe("claw2");
 
     const alerts = pendingOperatorAlerts(Date.now()) ?? "";
     expect(alerts).toMatch(/account "claw1" is excluded/);
     expect(alerts).toContain("Fix with `multi-clawd login claw1`.");
+    expect(alerts).not.toContain("stopped");
+  });
+
+  test("past its hard exclusion an ordinary rejected login is still only unproven, and the sibling serves", async () => {
+    writeState("claw1", recorded(SESSION_EXPIRED, Date.now() - 16 * 60_000));
+    writeState("claw2");
+    expect(await launchAccount()).toBe("claw2");
+    const alerts = pendingOperatorAlerts(Date.now()) ?? "";
+    expect(alerts).toMatch(/account "claw1" is unproven/);
+    expect(alerts).toContain("Fix with `multi-clawd login claw1`.");
+  });
+
+  test("with every account an ordinary dead login, the hard error is worded as it always was", async () => {
+    writeState("claw1", recorded(SESSION_EXPIRED, Date.now() - 60_000));
+    writeState("claw2", recorded(SESSION_EXPIRED, Date.now() - 60_000));
+    const outcome = await launchOutcome();
+    expect(outcome.error).toContain(
+      "every account's login is rejected by the Claude CLI — re-authenticate with `multi-clawd login <account>`.",
+    );
+    expect(outcome.error).not.toContain("stopped");
   });
 });

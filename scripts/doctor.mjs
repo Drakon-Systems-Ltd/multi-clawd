@@ -496,19 +496,23 @@ for (const account of accounts) {
   if (recorded?.status === "failed") {
     const ageMin = Math.max(0, Math.round((Date.now() - recorded.seenAt) / 60000));
     const age = ageMin < 90 ? `${ageMin}m` : `${Math.round(ageMin / 60)}h`;
-    // #221: signing in again cannot fix a subscription-access refusal. The
-    // pattern is the one in src/shim-core.ts (ORG_ACCESS_DISABLED_RE), kept
-    // here as a literal so doctor does not depend on a newer dist export.
+    // #221: an organisation denial. The stored cause decides; the wording is
+    // accepted too, as in src/shim-core.ts `isOrgAccessDenial` (the pattern is
+    // ORG_ACCESS_DISABLED_RE, kept here as a literal so doctor does not
+    // depend on a newer dist export). Signing in again cannot fix it, and
+    // while it stands the pool launches nothing.
     const accessDisabled =
-      typeof recorded.reason === "string" &&
-      /organi[sz]ation has disabled .{0,40}subscription access/i.test(recorded.reason);
+      recorded.cause === "org_access_disabled" ||
+      (typeof recorded.reason === "string" &&
+        /organi[sz]ation has disabled .{0,40}subscription access/i.test(recorded.reason));
     bad(
       `${account.id}: the Claude CLI rejected this login ${age} ago${
         recorded.reason ? ` (${recorded.reason})` : ""
       } and no successful turn has been seen since — ` +
         (accessDisabled
-          ? "logging in again will not fix this; once access is enabled for the account, prove it with " +
-            "`multi-clawd doctor --probe`"
+          ? "its organization has disabled Claude subscription access for Claude Code, so the pool is STOPPED " +
+            "and will not route to another account on its own; ask the organization's admin to enable access, " +
+            "then prove it with `multi-clawd doctor --probe` (logging in again does not lift this)"
           : `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
             `\`multi-clawd doctor --probe\``),
     );
@@ -665,9 +669,13 @@ else {
     const rawVerdicts = members.map((id) => {
       const state = readJson(join(STATE_DIR, `${id}.json`));
       const health = classifyAccountHealth(state, healthOptions, now);
-      return { id, verdict: health.verdict, utilization: health.utilization,
+      return { id, verdict: health.verdict, utilization: health.utilization, orgAccessDenied: health.orgAccessDenied === true,
         sevenDayResetsAt: pool.strategy === "reset-aware" ? sevenDayReset(state, healthOptions, now) : undefined };
     });
+    // #221: the launch path refuses before it selects while a member's
+    // organisation has disabled subscription access. Report that, not the
+    // account a selection would have landed on.
+    const deniedMembers = rawVerdicts.filter((v) => v.orgAccessDenied).map((v) => v.id);
     const verdicts = pool.strategy === "spread"
       ? withSpreadStats(rawVerdicts, spreadStatsFromHistory(readHistory(join(STATE_DIR, HISTORY_FILE)), now, spreadWindowMs(pool.spreadWindowMs)))
       : rawVerdicts;
@@ -683,7 +691,13 @@ else {
       identity?.status === "resolved" ? ` (${describeIdentity(identity, { raw: RAW })})` : "";
     const verdict = verdicts.find((v) => v.id === decision.account)?.verdict ?? "no_data";
     const home = members[0];
-    if (pool.strategy === "spread") {
+    if (deniedMembers.length > 0) {
+      bad(
+        `pool is STOPPED — ${deniedMembers.join(", ")} ${deniedMembers.length === 1 ? "is" : "are"} refused by ` +
+          `${deniedMembers.length === 1 ? "its" : "their"} organization (subscription access for Claude Code disabled); ` +
+          `no pooled turn is launched and no other account is chosen until that is resolved`,
+      );
+    } else if (pool.strategy === "spread") {
       // No home under spread: a launch off the first member is a placement,
       // not a rotation, so it is never reported as one.
       const picked = verdicts.find((v) => v.id === decision.account);

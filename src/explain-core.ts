@@ -8,7 +8,6 @@
  */
 import { DEFAULT_UTILIZATION_THRESHOLD, choosePoolAccount, poolStrategy, type PoolVerdict, type PoolStrategy } from "./health.js";
 import { decideStickySelection, type StickyEntry } from "./sticky.js";
-import { isSubscriptionAccessDisabledReason } from "./shim-core.js";
 import type { HistoryEvent } from "./history.js";
 import { describeSpreadPick, describeWindow, spreadStatsFromHistory, spreadWindowMs, withSpreadStats } from "./spread.js";
 
@@ -51,6 +50,8 @@ export interface ExplainModel {
     id: string;
     verdict: string;
     detail?: string;
+    /** `AccountHealth.orgAccessDenied` (#221): this member holds the pool. */
+    orgAccessDenied?: boolean;
     usage?: ExplainUsage[];
     /** `AccountHealth.utilization` (#93): the headroom figure near-limit picks rest on. */
     utilization?: number;
@@ -324,12 +325,12 @@ export function renderExplanation(model: ExplainModel): string {
     const nowMs = model.nowMs ?? Date.now();
     lines.push("RIGHT NOW");
     for (const h of model.health) {
-      // #221: "until it is re-authenticated" is wrong for the one rejected
-      // login that signing in again cannot fix; its detail names the remedy.
-      const word =
-        h.verdict === "credential_failed" && isSubscriptionAccessDisabledReason(h.detail)
-          ? "LOGIN REJECTED — excluded from the pool"
-          : (VERDICT_WORDS[h.verdict] ?? h.verdict);
+      // #221: not "until it is re-authenticated" — logging in does not lift
+      // an organisation denial, and the pool is not excluding the account
+      // and carrying on, it is stopped.
+      const word = h.orgAccessDenied
+        ? "ACCESS DISABLED BY ITS ORGANIZATION — the pool is stopped until this is resolved"
+        : (VERDICT_WORDS[h.verdict] ?? h.verdict);
       lines.push(`  ${h.id}: ${model.accounts.find((a) => a.id === h.id)?.disabled ? "disabled by operator" : word}${h.detail ? ` — ${h.detail}` : ""}`);
       lines.push(
         `      usage: ${h.usage?.length ? renderUsageLine(h.usage, nowMs) : "no live telemetry"}`,
@@ -352,7 +353,15 @@ export function renderExplanation(model: ExplainModel): string {
         };
       });
       const verdicts = spread ? withSpreadStats(rawVerdicts, spread) : rawVerdicts;
-      if (verdicts.length) {
+      // #221: the launch path refuses before it selects; say so instead of
+      // naming the account a selection would have landed on.
+      const heldBy = verdicts.filter((v) => model.health.find((row) => row.id === v.id)?.orgAccessDenied).map((v) => v.id);
+      if (heldBy.length) {
+        lines.push(
+          `  strategy: ${strategy} — POOL STOPPED: no launch and no rotation while ${heldBy.join(", ")} ` +
+            `${heldBy.length === 1 ? "is" : "are"} refused by ${heldBy.length === 1 ? "its" : "their"} organization`,
+        );
+      } else if (verdicts.length) {
         const preferred = choosePoolAccount(verdicts, strategy);
         const decision = decideStickySelection({ verdicts, sticky: model.stickyEntry, nowMs, minDwellMs: model.pool.minDwellMs, strategy });
         const picked = verdicts.find((v) => v.id === decision.account);

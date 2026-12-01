@@ -62,8 +62,8 @@ import {
   billingRefusalFor,
   classifyAccountHealth,
   credentialFailureFor,
-  credentialFixHint,
   lastAuthSuccessAt,
+  orgAccessDeniedMembers,
   overdueProbeAccount,
   pickPoolAccountForLaunch,
   poolStrategy,
@@ -348,6 +348,52 @@ function clearBillingAlert(key: string): void {
 }
 
 /**
+ * The registered pool's enabled members, so a heartbeat can check for an
+ * organisation denial (#221) without waiting for the next pooled launch.
+ * One pool per config; replaced on every registration pass.
+ */
+let heldPoolSource: { poolId: string; memberIds: string[] } | undefined;
+const POOL_HELD_ALERT_PREFIX = "pool-held:";
+
+function poolHeldText(
+  poolId: string,
+  held: ReadonlyArray<{ id: string; health: { reason?: string } }>,
+): string {
+  return (
+    `pool ${poolId}: stopped — ` +
+    held
+      .map((v) => `account "${v.id}": ${v.health.reason ?? "its organization has disabled subscription access"}`)
+      .join("; ") +
+    `. The pool will not route to another account on its own while this stands.`
+  );
+}
+
+/**
+ * The hold alert says what is true NOW (#221), like the billing alert. The
+ * denial is recorded by the shim during a turn, and the hold ends on a turn
+ * the operator runs outside the pool — neither passes through the pool's
+ * prepareExecution — so every surfacing re-reads the members' state: a
+ * denial that has just been recorded is announced without waiting for the
+ * next launch to be refused, and one that has been resolved stops being
+ * announced. Reads state files only; nothing is launched.
+ */
+function reconcilePoolHeldAlert(nowMs: number): void {
+  const source = heldPoolSource;
+  for (const key of alertKeysWithPrefix(alertState, POOL_HELD_ALERT_PREFIX)) {
+    if (!source || key !== `${POOL_HELD_ALERT_PREFIX}${source.poolId}`) alertState = clearAlert(alertState, key);
+  }
+  if (!source) return;
+  const key = `${POOL_HELD_ALERT_PREFIX}${source.poolId}`;
+  const held: Array<{ id: string; health: { reason?: string } }> = [];
+  for (const id of source.memberIds) {
+    const health = credentialFailureFor(readHealthState(id), nowMs);
+    if (health?.orgAccessDenied) held.push({ id, health });
+  }
+  if (held.length > 0) raiseAlert({ key, severity: "error", text: poolHeldText(source.poolId, held) });
+  else alertState = clearAlert(alertState, key);
+}
+
+/**
  * A billing alert must say what is true NOW, not what was true at the last
  * pooled launch (#126 review). The verdict ends on its own after the cooldown
  * and early on a successful turn — and a successful turn can come from a
@@ -383,6 +429,7 @@ function raiseAlert(alert: Parameters<typeof addAlert>[1]): void {
 export function pendingOperatorAlerts(nowMs: number): string | undefined {
   ingestAlertSpool();
   reconcileBillingAlerts(nowMs);
+  reconcilePoolHeldAlert(nowMs);
   return pendingAlertText(alertState, nowMs);
 }
 
@@ -1625,6 +1672,8 @@ export function registerPoolBackend(
   deps?: { resolver?: TokenRefResolver; launch?: BackendLaunch },
 ): void {
   const logger = api.logger;
+  // Until this pass registers a pool there is none to hold (#221).
+  heldPoolSource = undefined;
   if (!pool) return;
   const poolId = pool.id?.trim() || "clawd";
   const memberIds = (pool.accounts ?? []).filter((id) => registeredIds.has(id));
@@ -1682,6 +1731,7 @@ export function registerPoolBackend(
   }
   const stickyFile = join(multiClawdStateDir(), `pool-${poolId}.sticky.json`);
   const backend = buildBackend(poolAccount, execMode, deps?.launch, { pooled: true });
+  heldPoolSource = { poolId, memberIds: members.map((a) => a.id) };
   const { launch, transport } = launchTransports.get(backend)!;
   backend.prepareExecution = async (ctx: CliBackendPrepareExecutionContext) => {
     if (members.length === 0) throw new Error(`[multi-clawd] pool "${poolId}": every member has pool.accounts[].disabled: true`);
@@ -1697,6 +1747,28 @@ export function registerPoolBackend(
       id,
       health: classifyAccountHealth(state, options, now, requestedModel),
     }));
+    // #221: a member's organisation has disabled Claude subscription access
+    // for Claude Code. That can be an administrator's decision, and the pool
+    // cannot tell: the siblings may sit in another organisation (routing to
+    // them works around the restriction) or in the same one (each loses a
+    // turn before it is benched as well). So the pool does not choose. It
+    // stops, on this launch and on every later one, and tells the operator.
+    // Checked before anything else and before any state is written: no
+    // sticky entry is moved, no rotation is journalled, no account is
+    // re-tested, and a session already running is not touched — this only
+    // declines to start a new launch. It ends when a turn the operator runs
+    // on that account succeeds (`doctor --probe`), or when the operator takes
+    // the account out of the pool (`pool.accounts[].disabled`); never with
+    // time, and never because of `multi-clawd login`.
+    const heldKey = `${POOL_HELD_ALERT_PREFIX}${poolId}`;
+    const held = orgAccessDeniedMembers(verdicts);
+    if (held.length > 0) {
+      const text = poolHeldText(poolId, held);
+      logger.error(`[multi-clawd] ${text}`);
+      raiseAlert({ key: heldKey, severity: "error", text });
+      throw new Error(`[multi-clawd] ${text}`);
+    }
+    alertState = clearAlert(alertState, heldKey);
     // Every member's login is known-broken (#8): a dead native account used to
     // win all four clawd/* fallback rungs of a run because quota still said
     // `allowed`. There is no account to rotate to and no tier to degrade into
@@ -1706,20 +1778,9 @@ export function registerPoolBackend(
       const detail = verdicts
         .map((v) => `${v.id} (${v.health.reason ?? "credential rejected"})`)
         .join("; ");
-      // #221: when every member carries the subscription-access refusal there
-      // is no login to redo, and each member's own reason names the remedy.
-      // In a mixed pool only the members a login can fix are named for it.
-      const loginFixable = verdicts
-        .filter((v) => credentialFixHint(v.id, v.health.reason) !== "")
-        .map((v) => v.id);
       const text =
         `pool ${poolId}: every account's login is rejected by the Claude CLI — ` +
-        (loginFixable.length === 0
-          ? "logging in again will not fix this"
-          : loginFixable.length === verdicts.length
-            ? "re-authenticate with `multi-clawd login <account>`"
-            : `re-authenticate ${loginFixable.join(", ")} with \`multi-clawd login <account>\``) +
-        `. ${detail}`;
+        `re-authenticate with \`multi-clawd login <account>\`. ${detail}`;
       logger.error(`[multi-clawd] ${text}`);
       raiseAlert({ key: `pool-credentials:${poolId}`, severity: "error", text });
       // Sticky state describes quota rotation; a credential outage must not
@@ -1849,7 +1910,7 @@ export function registerPoolBackend(
           severity: "error",
           text: `pool ${poolId}: account "${v.id}" is excluded — ${
             v.health.reason ?? "its login was rejected by the Claude CLI"
-          }.${credentialFixHint(v.id, v.health.reason)}`,
+          }. Fix with \`multi-clawd login ${v.id}\`.`,
         });
       } else if (v.health.verdict === "credential_unverified") {
         // Same key, same latch: past the hard exclusion is not recovery. The
@@ -1859,7 +1920,7 @@ export function registerPoolBackend(
           severity: "error",
           text: `pool ${poolId}: account "${v.id}" is unproven — ${
             v.health.reason ?? "its login was last rejected by the Claude CLI"
-          }.${credentialFixHint(v.id, v.health.reason)}`,
+          }. Fix with \`multi-clawd login ${v.id}\`.`,
         });
       } else {
         alertState = clearAlert(alertState, key);

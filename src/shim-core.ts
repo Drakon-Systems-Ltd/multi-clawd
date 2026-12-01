@@ -102,8 +102,27 @@ export interface CredentialHealth {
   status: "failed" | "ok";
   /** Short human-readable failure detail (e.g. the CLI's auth error text). */
   reason?: string;
+  /**
+   * WHY the login is refused, when that changes what the pool may do (#221).
+   * Stored as its own field, decided from the CLI's full text at the moment
+   * it was seen, because `reason` is a capped excerpt: a classification that
+   * had to be re-read from the excerpt would be lost whenever the wording sat
+   * past the cap, and the pool would then treat the account as an ordinary
+   * dead login and rotate to a sibling. Only on `failed` records.
+   */
+  cause?: CredentialFailureCause;
   seenAt: number;
 }
+
+/**
+ * `org_access_disabled`: the Claude CLI reported that the account's
+ * organisation has disabled Claude subscription access for Claude Code. That
+ * can be an administrator's decision, so the pool does not work around it:
+ * while a member carries this cause the pool launches nothing and says why
+ * (health.ts `credentialFailureFor`, index.ts `prepareExecution`).
+ */
+export type CredentialFailureCause = "org_access_disabled";
+export const ORG_ACCESS_DISABLED_CAUSE: CredentialFailureCause = "org_access_disabled";
 
 /**
  * Billing health (#126): whether the provider last refused this account for
@@ -257,6 +276,11 @@ export function parseStoredState(raw: string): AccountHealthState | undefined {
         reason: typeof c.reason === "string" ? c.reason : undefined,
         seenAt: c.seenAt,
       };
+      // Only the one known cause, and only on a failure, survives the
+      // round-trip; an unknown value is dropped like any malformed field.
+      if (c.status === "failed" && c.cause === ORG_ACCESS_DISABLED_CAUSE) {
+        credential.cause = ORG_ACCESS_DISABLED_CAUSE;
+      }
     }
   }
   // Same tolerance for the billing record (#126).
@@ -339,6 +363,16 @@ export function mergeHealthStates(
   let credential = disk.credential;
   if (live.credential && (!credential || live.credential.seenAt >= credential.seenAt)) {
     credential = live.credential;
+    // #221: a newer FAILURE does not end an organisation denial already on
+    // disk — only an observed success does. Without this, a later ordinary
+    // failure on the same account (an expired session, the login probe's
+    // re-stamp) would replace the denial with a plain dead-login record,
+    // which expires into a re-test and lets the pool rotate to a sibling.
+    // Carried from disk only: a denial that exists solely in this process's
+    // memory while disk holds something newer was superseded there.
+    if (credential.status === "failed" && !isOrgAccessDenial(credential) && isOrgAccessDenial(disk.credential)) {
+      credential = { ...credential, cause: ORG_ACCESS_DISABLED_CAUSE };
+    }
   }
   if (
     now !== undefined &&
@@ -958,21 +992,36 @@ export function parseSuccessResult(line: string): boolean {
  * record carries no kind at all. Those other texts are deliberately left as
  * they were (see #126 below). Note that this text is the build's DEFAULT for
  * the kind: it is what the CLI prints whenever the plan is not known to be
- * Pro or Max, so it does not prove an admin's decision — only that the
- * account is refused and that logging in again will not change it. The
+ * Pro or Max, so it does not prove an admin's decision — but it cannot rule
+ * one out either. The pool therefore does not work around it: the failure is
+ * stored with the cause `org_access_disabled`, and while a member carries it
+ * the pool stops and tells the operator instead of choosing a sibling. The
  * subject ("organization has disabled") is required so that other things an
  * organisation can disable do not match.
  */
 const ORG_ACCESS_DISABLED_RE = /organi[sz]ation has disabled .{0,40}subscription access/i;
 
 /**
- * Is a recorded credential-failure reason (or any text carrying one) the
- * subscription-access refusal (#221)? The surfaces that tell the operator how
- * to fix a rejected login ask this, because the usual fix — log in again —
- * does nothing for this one.
+ * Is this text the subscription-access refusal (#221)? Used on the CLI's FULL
+ * error text when the failure is parsed, to decide the stored cause. Readers
+ * of a stored record ask `isOrgAccessDenial` instead.
  */
 export function isSubscriptionAccessDisabledReason(reason: string | undefined): boolean {
   return typeof reason === "string" && ORG_ACCESS_DISABLED_RE.test(reason);
+}
+
+/**
+ * Does this stored credential record say the account's organisation has
+ * disabled subscription access (#221)? The stored cause decides. The wording
+ * of the stored reason is accepted as well, so a record written without the
+ * field (by hand, or by a build that had the pattern but not the field) is
+ * never read as the weaker, expiring kind of failure.
+ */
+export function isOrgAccessDenial(credential: CredentialHealth | undefined): boolean {
+  return (
+    credential?.status === "failed" &&
+    (credential.cause === ORG_ACCESS_DISABLED_CAUSE || isSubscriptionAccessDisabledReason(credential.reason))
+  );
 }
 
 const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
@@ -996,7 +1045,9 @@ const AUTH_REASON_MAX_CHARS = 200;
  * QUOTING auth text must not trigger. Returns the failing message text so the
  * exclusion is diagnosable later.
  */
-export function parseAuthFailure(line: string): { reason: string } | undefined {
+export function parseAuthFailure(
+  line: string,
+): { reason: string; cause?: CredentialFailureCause } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
   // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
   if (
@@ -1014,7 +1065,12 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   if (r.error === BILLING_REFUSAL_ERROR_KIND) return undefined;
   for (const text of errorRecordTexts(r)) {
     if (AUTH_FAILURE_PATTERNS.some((p) => p.test(text))) {
-      return { reason: text.trim().slice(0, AUTH_REASON_MAX_CHARS) };
+      const reason = text.trim().slice(0, AUTH_REASON_MAX_CHARS);
+      // #221: the cause is decided here, on the whole text, never on the
+      // capped excerpt that is stored beside it.
+      return isSubscriptionAccessDisabledReason(text)
+        ? { reason, cause: ORG_ACCESS_DISABLED_CAUSE }
+        : { reason };
     }
   }
   // #68: the CLI's TYPED error kind for a dead login, whatever the wording.
@@ -1133,13 +1189,18 @@ export function recordCredentialFailure(
   state: AccountHealthState,
   reason: string,
   now: number,
+  cause?: CredentialFailureCause,
 ): AccountHealthState {
+  // #221: an organisation denial already on this account outlives any later
+  // failure; only an observed success ends it (see mergeHealthStates).
+  const denial = cause === ORG_ACCESS_DISABLED_CAUSE || isOrgAccessDenial(state.credential);
   return {
     ...state,
     updatedAt: now,
     credential: {
       status: "failed",
       reason: reason.slice(0, AUTH_REASON_MAX_CHARS),
+      ...(denial ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),
       seenAt: now,
     },
   };

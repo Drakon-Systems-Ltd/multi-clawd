@@ -822,7 +822,8 @@ async function explain(args = []) {
       staleAfterMs: pool?.staleAfterMs,
     }, now);
     // #93: the headroom figure the pool ranks near-limit members by.
-    return { id: a.id, verdict: h.verdict, detail, usage, utilization: h.utilization };
+    // #221: an organisation denial holds the whole pool; explain says so.
+    return { id: a.id, verdict: h.verdict, detail, usage, utilization: h.utilization, ...(h.orgAccessDenied ? { orgAccessDenied: true } : {}) };
   });
   let stickyAccount;
   let stickyEntry;
@@ -940,6 +941,7 @@ async function usageCommand(args) {
     const h = health.classifyAccountHealth(state, healthOptions, now);
     row.verdict = h.verdict;
     row.reason = h.reason;
+    if (h.orgAccessDenied) row.orgAccessDenied = true;
     if (h.utilization !== undefined) row.utilization = h.utilization;
     if (pool?.strategy === "reset-aware") resetById.set(a.id, health.sevenDayReset(state, healthOptions, now));
     rows.push(row);
@@ -966,8 +968,14 @@ async function usageCommand(args) {
       next = verdicts.length ? health.choosePoolAccount(verdicts) : undefined;
     }
   }
+  // #221: while a member's organisation has disabled subscription access the
+  // pool launches nothing, so there is no next launch to name.
+  const stoppedBy = pool
+    ? pool.accounts.filter((id) => !accounts.find((a) => a.id === id)?.disabled && rows.find((r) => r.id === id)?.orgAccessDenied)
+    : [];
+  if (stoppedBy.length) next = undefined;
   if (args.includes("--json")) {
-    console.log(JSON.stringify({ at: new Date(now).toISOString(), rotateAt, warnThreshold, pool: pool?.id, nextLaunch: next, accounts: rows }, null, 2));
+    console.log(JSON.stringify({ at: new Date(now).toISOString(), rotateAt, warnThreshold, pool: pool?.id, nextLaunch: next, ...(stoppedBy.length ? { poolStoppedBy: stoppedBy } : {}), accounts: rows }, null, 2));
     return;
   }
   const pct = (u) => `${Math.round(u * 100)}%`;
@@ -1000,7 +1008,9 @@ async function usageCommand(args) {
   }
   if (pool) {
     const allDisabled = pool.accounts.length > 0 && pool.accounts.every((id) => accounts.find((a) => a.id === id)?.disabled === true);
-    console.log(next ? `  next pooled launch (${pool.id}/…) runs on ${BOLD}${next}${RESET}` : allDisabled
+    console.log(stoppedBy.length
+      ? `  ${BOLD}pool stopped: ${stoppedBy.join(", ")} refused by ${stoppedBy.length === 1 ? "its" : "their"} organization — no pooled launch until resolved${RESET}`
+      : next ? `  next pooled launch (${pool.id}/…) runs on ${BOLD}${next}${RESET}` : allDisabled
       ? `  ${BOLD}pool.accounts[].disabled: every pool member is disabled${RESET}`
       : `  ${BOLD}no selectable pool member${RESET}`);
   }
@@ -1082,6 +1092,13 @@ async function login() {
   try {
     if (idx.clearAccountCredentialFailure?.(acc.id)) {
       console.log(`\n  ↻ cleared ${acc.id}'s recorded login failure — the pool can use it again.`);
+    } else if (idx.accountHasOrgAccessDenial?.(acc.id)) {
+      // #221: signing in does not show that the organisation allows access.
+      console.log(
+        `\n  ⚠ ${acc.id} is still marked as refused by its organization (subscription access for Claude Code ` +
+          `disabled), and the pool stays stopped. Signing in does not lift this: once the admin has enabled ` +
+          `access, prove it with \`multi-clawd doctor --probe\`.`,
+      );
     }
   } catch {
     /* clearing is a courtesy; never fail a login over it */

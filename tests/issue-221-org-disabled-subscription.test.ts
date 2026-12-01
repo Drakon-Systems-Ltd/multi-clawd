@@ -4,10 +4,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  isOrgAccessDenial,
   isSubscriptionAccessDisabledReason,
+  mergeHealthStates,
   parseAuthFailure,
   parseBillingRefusal,
   parseModelLimitError,
+  parseStoredState,
   parseTransientApiError,
   recordCredentialFailure,
   type AccountHealthState,
@@ -16,10 +19,9 @@ import {
   CREDENTIAL_FAILED_TTL_MS,
   classifyAccountHealth,
   credentialFailureFor,
-  credentialFixHint,
-  pickPoolAccountForLaunch,
-  type PoolVerdict,
+  orgAccessDeniedMembers,
 } from "../src/health";
+import { createDirectOrderController } from "../src/direct-sync";
 import { chooseRetryAccount, RETRY_ROSTER_ENV } from "../src/retry-plan";
 import { readHistory } from "../src/history";
 import { renderExplanation } from "../src/explain-core";
@@ -32,6 +34,10 @@ import { cleanShimEnv } from "./shim-env";
  * will change that. The refusal used to be forwarded as an ordinary error
  * with nothing recorded, so selection chose the same account again on every
  * launch.
+ *
+ * The refusal can be an administrator's decision, so the pool does not work
+ * around it either: it stops and tells the operator, and it stays stopped
+ * until a turn on that account succeeds. It never moves to a sibling for it.
  *
  * Evidence basis (no live call was made and no credential was read): the
  * strings of the public Claude CLI build 2.1.333. That build reports the
@@ -199,108 +205,170 @@ describe("parseAuthFailure: organisation-disabled subscription access (#221)", (
   });
 });
 
-function verdictsFor(states: Array<[string, AccountHealthState | undefined]>, nowMs: number): PoolVerdict[] {
-  return states.map(([id, state]) => ({ id, verdict: classifyAccountHealth(state, {}, nowMs, MODEL).verdict }));
-}
-
-describe("an organisation-disabled account is benched and a healthy sibling is routed to (#221)", () => {
-  const disabled = (id: string): AccountHealthState =>
+describe("an organisation-denied account holds the pool; it is not benched and routed around (#221)", () => {
+  const parsed = parseAuthFailure(errorResult({}, ORG_DISABLED_TEXT))!;
+  const disabled = (id: string, at = NOW): AccountHealthState =>
+    recordCredentialFailure({ accountId: id, windows: {} }, parsed.reason, at, parsed.cause);
+  const expired = (id: string): AccountHealthState =>
     recordCredentialFailure(
       { accountId: id, windows: {} },
-      parseAuthFailure(errorResult({}, ORG_DISABLED_TEXT))!.reason,
-      NOW,
-    );
-
-  test("parse, record, classify: credential_failed, for every model, with the CLI's own advice", () => {
-    const health = classifyAccountHealth(disabled("claw1"), {}, NOW, MODEL);
-    expect(health.verdict).toBe("credential_failed");
-    expect(health.reason).toContain("ask your admin to enable access");
-    expect(classifyAccountHealth(disabled("claw1"), {}, NOW, "claude-opus-5-5").verdict).toBe("credential_failed");
-  });
-
-  test("the stated remedy is never to log in again, inside the exclusion or past it", () => {
-    const failed = credentialFailureFor(disabled("claw1"), NOW + 60_000)!;
-    expect(failed.verdict).toBe("credential_failed");
-    expect(failed.reason).toBe(
-      `login rejected by the Claude CLI 1m ago: ${ORG_DISABLED_TEXT} — ` +
-        "logging in again will not fix this; once access is enabled for the account, " +
-        "prove it with `multi-clawd doctor --probe`",
-    );
-    const unverified = credentialFailureFor(disabled("claw1"), NOW + CREDENTIAL_FAILED_TTL_MS + 60_000)!;
-    expect(unverified.verdict).toBe("credential_unverified");
-    expect(unverified.reason).toContain("and not proven since — logging in again will not fix this");
-    expect(unverified.reason).toContain("`multi-clawd doctor --probe`");
-    for (const reason of [failed.reason!, unverified.reason!]) {
-      expect(reason).not.toContain("re-authenticate");
-      expect(credentialFixHint("claw1", reason)).toBe("");
-    }
-  });
-
-  test("every other rejected login keeps the advice it had", () => {
-    const expired = recordCredentialFailure(
-      { accountId: "claw1", windows: {} },
       "Failed to authenticate: OAuth session expired and could not be refreshed",
       NOW,
     );
-    const failed = credentialFailureFor(expired, NOW + 60_000)!;
+
+  test("the parser names the cause, from the notice and from the result, and only for this wording", () => {
+    expect(parsed.cause).toBe("org_access_disabled");
+    expect(parseAuthFailure(synthetic({ error: "oauth_org_not_allowed" }, ORG_DISABLED_TEXT))?.cause).toBe("org_access_disabled");
+    expect(parseAuthFailure(errorResult({}, "Not logged in · Please run /login"))).toEqual({
+      reason: "Not logged in · Please run /login",
+    });
+  });
+
+  test("the cause is stored beside the reason and survives the state file round-trip", () => {
+    const state = disabled("claw1");
+    expect(state.credential).toEqual({ status: "failed", reason: ORG_DISABLED_TEXT, cause: "org_access_disabled", seenAt: NOW });
+    expect(parseStoredState(JSON.stringify(state))?.credential).toEqual(state.credential);
+    // An unknown cause, or a cause on an "ok" record, is dropped on read.
+    const odd = (credential: Record<string, unknown>) =>
+      parseStoredState(JSON.stringify({ accountId: "claw1", windows: {}, credential }))?.credential;
+    expect(odd({ status: "failed", reason: "x", cause: "something_else", seenAt: NOW })).toEqual({ status: "failed", reason: "x", seenAt: NOW });
+    expect(odd({ status: "ok", cause: "org_access_disabled", seenAt: NOW })).toEqual({ status: "ok", reason: undefined, seenAt: NOW });
+    // Every other failure is stored exactly as before: no cause key at all.
+    expect(Object.keys(expired("claw1").credential!).sort()).toEqual(["reason", "seenAt", "status"]);
+  });
+
+  test("the cause is decided on the full text, so wording past the stored excerpt is not lost", () => {
+    const long = `${"Request refused by policy gateway. ".repeat(8)}${ORG_DISABLED_TEXT}`;
+    const hit = parseAuthFailure(errorResult({}, long))!;
+    expect(hit.reason).toHaveLength(200);
+    expect(isSubscriptionAccessDisabledReason(hit.reason)).toBe(false);
+    expect(hit.cause).toBe("org_access_disabled");
+    const state = recordCredentialFailure({ accountId: "claw1", windows: {} }, hit.reason, NOW, hit.cause);
+    const health = classifyAccountHealth(parseStoredState(JSON.stringify(state)), {}, NOW + 3600_000, MODEL);
+    expect(health).toMatchObject({ verdict: "credential_failed", orgAccessDenied: true });
+  });
+
+  test("classify: credential_failed with the hold flag, for every model, with the admin remedy", () => {
+    const health = classifyAccountHealth(disabled("claw1"), {}, NOW + 60_000, MODEL);
+    expect(health.verdict).toBe("credential_failed");
+    expect(health.orgAccessDenied).toBe(true);
+    expect(health.reason).toBe(
+      "the Claude CLI reported 1m ago that this account's organization has disabled Claude subscription access " +
+        `for Claude Code: ${ORG_DISABLED_TEXT} — ask the organization's admin to enable access, then prove it with ` +
+        "`multi-clawd doctor --probe`; logging in again does not lift this",
+    );
+    expect(health.reason).not.toContain("re-authenticate");
+    expect(classifyAccountHealth(disabled("claw1"), {}, NOW, "claude-opus-5-5").orgAccessDenied).toBe(true);
+  });
+
+  test("it never expires and never becomes a re-test: same verdict at 14m, 16m, a week and a year", () => {
+    for (const age of [14 * 60_000, CREDENTIAL_FAILED_TTL_MS + 60_000, 7 * 86_400_000, 365 * 86_400_000]) {
+      const health = credentialFailureFor(disabled("claw1"), NOW + age)!;
+      expect(health.verdict, `age ${age}`).toBe("credential_failed");
+      expect(health.orgAccessDenied).toBe(true);
+      // No time at which it ends, so nothing downstream can count it down.
+      expect(health.resumeAt).toBeUndefined();
+      expect(health.reason).not.toContain("not proven since");
+    }
+    // The state file's retention pruning keeps it too.
+    const old = disabled("claw1");
+    expect(mergeHealthStates(old, { accountId: "claw1", windows: {} }, NOW + 365 * 86_400_000, 86_400_000).credential).toEqual(
+      old.credential,
+    );
+  });
+
+  test("only an observed success ends it: a later failure keeps the cause, an ok record clears it", () => {
+    const later = recordCredentialFailure(disabled("claw1"), "Not logged in · Please run /login", NOW + 60_000);
+    expect(later.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: NOW + 60_000 });
+    expect(classifyAccountHealth(later, {}, NOW + 120_000, MODEL).orgAccessDenied).toBe(true);
+    const ok: AccountHealthState = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: NOW + 60_000 } };
+    expect(classifyAccountHealth(mergeHealthStates(disabled("claw1"), ok), {}, NOW + 120_000, MODEL).verdict).not.toBe("credential_failed");
+    // After a clear, a new ordinary failure is ordinary again.
+    const afterClear = recordCredentialFailure(ok, "Not logged in · Please run /login", NOW + 180_000);
+    expect(afterClear.credential?.cause).toBeUndefined();
+    expect(classifyAccountHealth(afterClear, {}, NOW + 181_000, MODEL).orgAccessDenied).toBeUndefined();
+  });
+
+  test("the pool hold names every denied member, in pool order, and nothing else", () => {
+    const row = (id: string, state: AccountHealthState | undefined) => ({ id, health: classifyAccountHealth(state, {}, NOW, MODEL) });
+    const healthy: AccountHealthState = { accountId: "claw2", windows: {} };
+    expect(orgAccessDeniedMembers([row("claw1", disabled("claw1")), row("claw2", healthy)]).map((m) => m.id)).toEqual(["claw1"]);
+    expect(orgAccessDeniedMembers([row("claw2", healthy), row("claw3", undefined), row("claw1", disabled("claw1"))]).map((m) => m.id)).toEqual(["claw1"]);
+    expect(orgAccessDeniedMembers([row("claw1", expired("claw1")), row("claw2", healthy)])).toEqual([]);
+    expect(orgAccessDeniedMembers([row("claw1", undefined), row("claw2", healthy)])).toEqual([]);
+  });
+
+  test("every other rejected login keeps the verdicts and advice it had", () => {
+    const failed = credentialFailureFor(expired("claw1"), NOW + 60_000)!;
+    expect(failed.verdict).toBe("credential_failed");
+    expect(failed.orgAccessDenied).toBeUndefined();
+    expect(failed.resumeAt).toBe(NOW + CREDENTIAL_FAILED_TTL_MS);
     expect(failed.reason).toContain("— re-authenticate this account");
-    expect(credentialFixHint("claw1", failed.reason)).toBe(" Fix with `multi-clawd login claw1`.");
-    expect(credentialFixHint("claw1", undefined)).toBe(" Fix with `multi-clawd login claw1`.");
-    const unverified = credentialFailureFor(expired, NOW + CREDENTIAL_FAILED_TTL_MS + 60_000)!;
+    const unverified = credentialFailureFor(expired("claw1"), NOW + CREDENTIAL_FAILED_TTL_MS + 60_000)!;
+    expect(unverified.verdict).toBe("credential_unverified");
     expect(unverified.reason).toContain("re-authenticate, or prove it with `multi-clawd doctor --probe`");
   });
 
-  test("explain's verdict line does not say re-authenticate for it, and still does for a dead login", () => {
-    const expired = recordCredentialFailure(
-      { accountId: "claw2", windows: {} },
-      "Failed to authenticate: OAuth session expired and could not be refreshed",
-      NOW,
-    );
+  test("explain says the pool is stopped and picks no account; a dead login reads as it did", () => {
+    const denied = classifyAccountHealth(disabled("claw1"), {}, NOW + 60_000, MODEL);
     const out = renderExplanation({
       accounts: [{ id: "claw1" }, { id: "claw2" }],
       pool: { id: "clawd", accounts: ["claw1", "claw2"] },
       health: [
-        { id: "claw1", verdict: "credential_failed", detail: credentialFailureFor(disabled("claw1"), NOW + 60_000)!.reason },
-        { id: "claw2", verdict: "credential_failed", detail: credentialFailureFor(expired, NOW + 60_000)!.reason },
+        { id: "claw1", verdict: denied.verdict, detail: denied.reason, orgAccessDenied: denied.orgAccessDenied },
+        { id: "claw2", verdict: "ok" },
       ],
       nowMs: NOW + 60_000,
     });
-    const line = (id: string) => out.split("\n").find((l) => l.includes(`${id}: LOGIN REJECTED`))!;
-    expect(line("claw1")).toContain("logging in again will not fix this");
-    expect(line("claw1")).toContain("ask your admin to enable access");
-    expect(line("claw1")).not.toMatch(/re-authenticate/i);
-    expect(line("claw2")).toContain("excluded from the pool until it is re-authenticated");
+    const claw1 = out.split("\n").find((l) => l.includes("claw1: ACCESS DISABLED"))!;
+    expect(claw1).toContain("ACCESS DISABLED BY ITS ORGANIZATION — the pool is stopped until this is resolved");
+    expect(claw1).toContain("multi-clawd doctor --probe");
+    expect(claw1).not.toMatch(/re-authenticate/i);
+    expect(out).toContain("POOL STOPPED: no launch and no rotation while claw1 is refused by its organization");
+    expect(out).not.toMatch(/picked claw2/);
+
+    const dead = renderExplanation({
+      accounts: [{ id: "claw1" }, { id: "claw2" }],
+      pool: { id: "clawd", accounts: ["claw1", "claw2"] },
+      health: [
+        { id: "claw1", verdict: "credential_failed", detail: credentialFailureFor(expired("claw1"), NOW + 60_000)!.reason },
+        { id: "claw2", verdict: "ok" },
+      ],
+      nowMs: NOW + 60_000,
+    });
+    expect(dead).toContain("claw1: LOGIN REJECTED — excluded from the pool until it is re-authenticated");
+    expect(dead).toContain("picked claw2");
+    expect(dead).not.toContain("POOL STOPPED");
   });
 
-  test("doctor's credential line uses the same pattern and the same remedy", () => {
+  test("doctor's credential line reads the stored cause, keeps the same pattern, and says the pool is stopped", () => {
     // doctor.mjs carries the pattern as a literal (it may run against an older
     // dist); this keeps the two copies from drifting apart.
     const literal = "/organi[sz]ation has disabled .{0,40}subscription access/i";
     expect(readFileSync(join(ROOT, "src", "shim-core.ts"), "utf8")).toContain(`const ORG_ACCESS_DISABLED_RE = ${literal};`);
     const doctor = readFileSync(join(ROOT, "scripts", "doctor.mjs"), "utf8");
     expect(doctor).toContain(`${literal}.test(recorded.reason)`);
-    expect(doctor).toContain("logging in again will not fix this; once access is enabled for the account, prove it with ");
+    expect(doctor).toContain('recorded.cause === "org_access_disabled"');
+    expect(doctor).toContain("so the pool is STOPPED ");
+    expect(doctor).toContain("(logging in again does not lift this)");
   });
 
-  test("the reason check reads only this refusal", () => {
+  test("the wording check and the record check read only this refusal", () => {
     expect(isSubscriptionAccessDisabledReason(ORG_DISABLED_TEXT)).toBe(true);
     expect(isSubscriptionAccessDisabledReason(PAST_DUE_TEXT)).toBe(false);
     expect(isSubscriptionAccessDisabledReason("Not logged in · Please run /login")).toBe(false);
     expect(isSubscriptionAccessDisabledReason("")).toBe(false);
     expect(isSubscriptionAccessDisabledReason(undefined)).toBe(false);
+    expect(isOrgAccessDenial(undefined)).toBe(false);
+    expect(isOrgAccessDenial({ status: "ok", reason: ORG_DISABLED_TEXT, seenAt: NOW })).toBe(false);
+    expect(isOrgAccessDenial({ status: "failed", reason: PAST_DUE_TEXT, seenAt: NOW })).toBe(false);
+    expect(isOrgAccessDenial({ status: "failed", reason: "anything", cause: "org_access_disabled", seenAt: NOW })).toBe(true);
+    expect(isOrgAccessDenial({ status: "failed", reason: ORG_DISABLED_TEXT, seenAt: NOW })).toBe(true);
   });
 
-  test("the next launch goes to the healthy sibling, in either pool order", () => {
-    const healthy: AccountHealthState = { accountId: "claw2", windows: {} };
-    expect(pickPoolAccountForLaunch(verdictsFor([["claw1", disabled("claw1")], ["claw2", healthy]], NOW), NOW)).toBe("claw2");
-    expect(pickPoolAccountForLaunch(verdictsFor([["claw2", healthy], ["claw1", disabled("claw1")]], NOW), NOW)).toBe("claw2");
-    // A standby that has never run is healthy enough to take over.
-    expect(pickPoolAccountForLaunch(verdictsFor([["claw1", disabled("claw1")], ["claw3", undefined]], NOW), NOW)).toBe("claw3");
-  });
-
-  test("an in-turn hop from another account skips it and takes the healthy sibling", () => {
+  test("an in-turn hop from another account never lands on it", () => {
     const states: Record<string, AccountHealthState | undefined> = {
-      "/s/claw1.json": disabled("claw1"),
+      "/s/claw1.json": disabled("claw1", NOW - 30 * 86_400_000),
       "/s/claw3.json": undefined,
     };
     const roster = [
@@ -309,7 +377,61 @@ describe("an organisation-disabled account is benched and a healthy sibling is r
     ];
     const readState = (file: string) => states[file];
     expect(chooseRetryAccount({ roster, readState, modelId: MODEL, nowMs: NOW })?.id).toBe("claw3");
+    // Alone in the roster it is not taken, however old the record is: no
+    // overdue re-test exists for it.
     expect(chooseRetryAccount({ roster: roster.slice(0, 1), readState, modelId: MODEL, nowMs: NOW })).toBeUndefined();
+  });
+
+  test("the direct route writes no order and no sticky entry while a member is denied, and resumes after", async () => {
+    const health: Record<string, AccountHealthState | undefined> = { claw1: disabled("claw1"), claw2: undefined };
+    const calls: string[][] = [];
+    const stickyWrites: unknown[] = [];
+    const logs: string[] = [];
+    let order: string[] | null = null;
+    const controller = createDirectOrderController({
+      members: [
+        { accountId: "claw1", profileId: "anthropic:claw1", source: { kind: "existing" } },
+        { accountId: "claw2", profileId: "anthropic:claw2", source: { kind: "existing" } },
+      ],
+      agents: ["main"],
+      runner: async (args) => {
+        calls.push(args);
+        if (args[2] === "list") {
+          return { code: 0, stderr: "", stdout: JSON.stringify({ profiles: [{ id: "anthropic:claw1", provider: "anthropic" }, { id: "anthropic:claw2", provider: "anthropic" }] }) };
+        }
+        if (args[3] === "get") return { code: 0, stderr: "", stdout: JSON.stringify({ order }) };
+        if (args[3] === "set") {
+          order = args.slice(8);
+          return { code: 0, stderr: "", stdout: "" };
+        }
+        return { code: 1, stderr: "", stdout: "" };
+      },
+      readHealth: (id) => health[id],
+      healthOptions: {},
+      configOrder: () => undefined,
+      readSticky: () => undefined,
+      writeSticky: (e) => {
+        stickyWrites.push(e);
+      },
+      logger: { info: (m) => logs.push(m), warn: (m) => logs.push(m) },
+      now: () => NOW + 60_000,
+    });
+
+    for (let i = 0; i < 3; i++) {
+      expect(await controller.tick()).toEqual({ managedOrder: [], agents: [] });
+    }
+    // The OpenClaw CLI was never run: nothing read, nothing written.
+    expect(calls).toEqual([]);
+    expect(stickyWrites).toEqual([]);
+    // Said once, not once per tick.
+    expect(logs.filter((l) => l.includes("anthropic order left unchanged"))).toHaveLength(1);
+    expect(logs[0]).toContain("claw1 is refused by its organization");
+
+    // Lifted: the loop does its normal work again.
+    health.claw1 = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: NOW + 120_000 } };
+    const report = await controller.tick();
+    expect(report.managedOrder).toEqual(["anthropic:claw1", "anthropic:claw2"]);
+    expect(calls.length).toBeGreaterThan(0);
   });
 });
 
@@ -398,11 +520,14 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     expect(res.stderr).toContain("auth failure recorded for claw1");
 
     const state = readState(b.claw1State);
-    expect(state.credential).toMatchObject({ status: "failed", reason: ORG_DISABLED_TEXT });
+    expect(state.credential).toMatchObject({ status: "failed", reason: ORG_DISABLED_TEXT, cause: "org_access_disabled" });
     // An account fault on the credential dimension only: not billing, not quota.
     expect(state.billing).toBeUndefined();
     expect(Object.keys(state.windows)).toEqual([]);
-    expect(classifyAccountHealth(state, {}, Date.now(), MODEL).verdict).toBe("credential_failed");
+    expect(classifyAccountHealth(state, {}, Date.now(), MODEL)).toMatchObject({
+      verdict: "credential_failed",
+      orgAccessDenied: true,
+    });
   });
 
   test("nothing is retried in-turn and the sibling's records are not touched", () => {
@@ -446,28 +571,38 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     expect(existsSync(join(b.claw2Dir, "projects"))).toBe(false);
   });
 
-  test("the next launch is routed to the healthy sibling, which serves it; the refusal stays on record", () => {
+  test("after the refusal the pool is held: the record on disk marks the member, at once and a month later", () => {
     const b = box();
     runShim(envFor(b, "claw1"));
 
-    const now = Date.now();
-    const pool = verdictsFor([["claw1", stateOrNothing(b.claw1State)], ["claw2", stateOrNothing(b.claw2State)]], now);
-    expect(pool).toEqual([
-      { id: "claw1", verdict: "credential_failed" },
-      { id: "claw2", verdict: "no_data" },
-    ]);
-    expect(pickPoolAccountForLaunch(pool, now)).toBe("claw2");
+    const rows = (now: number) =>
+      ([["claw1", b.claw1State], ["claw2", b.claw2State]] as const).map(([id, file]) => ({
+        id,
+        health: classifyAccountHealth(stateOrNothing(file), {}, now, MODEL),
+      }));
+    for (const now of [Date.now(), Date.now() + 30 * 86_400_000]) {
+      expect(orgAccessDeniedMembers(rows(now)).map((m) => m.id)).toEqual(["claw1"]);
+      expect(rows(now)[1].health.verdict).toBe("no_data");
+    }
+    // Nothing was launched on, or written for, the sibling.
+    expect(existsSync(b.claw2State)).toBe(false);
+  });
 
+  test("a turn the operator runs on another account says nothing about the denied one", () => {
+    const b = box();
+    runShim(envFor(b, "claw1"));
     const env = envFor(b, "claw2");
     const res = runShim(env);
     expect(res.status).toBe(0);
     expect(res.stdout).toBe(directStdout(env));
-    const result = records(res.stdout).find((r) => r.type === "result");
-    expect(result).toMatchObject({ is_error: false, served_by: "claw2", result: "the prompt", config_dir: b.claw2Dir });
     expect(res.stderr).not.toContain("auth failure recorded");
-    // The sibling's success says nothing about the disabled account.
+    expect(res.stderr).not.toContain("auth recovered");
     expect(stateOrNothing(b.claw2State)?.credential?.status).not.toBe("failed");
-    expect(readState(b.claw1State).credential).toMatchObject({ status: "failed", reason: ORG_DISABLED_TEXT });
+    expect(readState(b.claw1State).credential).toMatchObject({
+      status: "failed",
+      reason: ORG_DISABLED_TEXT,
+      cause: "org_access_disabled",
+    });
   });
 
   test("a healthy turn that only quotes the message records nothing", () => {
@@ -482,13 +617,41 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     expect(existsSync(b.claw1State)).toBe(false);
   });
 
-  test("a quoting success still counts as a success: an earlier failure on that account is cleared", () => {
+  test("a real successful turn on the account, started after the denial, lifts it", () => {
     const b = box();
     writeFileSync(
       b.claw2State,
-      JSON.stringify(recordCredentialFailure({ accountId: "claw2", windows: {} }, ORG_DISABLED_TEXT, Date.now() - 60_000)),
+      JSON.stringify(
+        recordCredentialFailure({ accountId: "claw2", windows: {} }, ORG_DISABLED_TEXT, Date.now() - 60_000, "org_access_disabled"),
+      ),
     );
     const res = runShim(envFor(b, "claw2", { MC221_QUOTE: "1" }));
+    expect(res.status).toBe(0);
+    expect(res.stderr).toContain("auth recovered for claw2");
+    expect(readState(b.claw2State).credential).toEqual({ status: "ok", seenAt: expect.any(Number) });
+  });
+
+  test("a turn that was already running when the denial was recorded does not lift it", () => {
+    const b = box();
+    // Stamped after this shim starts: the record is newer than the launch.
+    const seenAt = Date.now() + 3600_000;
+    writeFileSync(
+      b.claw2State,
+      JSON.stringify(recordCredentialFailure({ accountId: "claw2", windows: {} }, ORG_DISABLED_TEXT, seenAt, "org_access_disabled")),
+    );
+    const res = runShim(envFor(b, "claw2"));
+    expect(res.status).toBe(0);
+    expect(res.stderr).not.toContain("auth recovered");
+    expect(readState(b.claw2State).credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt });
+  });
+
+  test("an ordinary dead login is still cleared by any clean exit, as before", () => {
+    const b = box();
+    writeFileSync(
+      b.claw2State,
+      JSON.stringify(recordCredentialFailure({ accountId: "claw2", windows: {} }, "Not logged in · Please run /login", Date.now() - 60_000)),
+    );
+    const res = runShim(envFor(b, "claw2"));
     expect(res.status).toBe(0);
     expect(res.stderr).toContain("auth recovered for claw2");
     expect(readState(b.claw2State).credential?.status).toBe("ok");
