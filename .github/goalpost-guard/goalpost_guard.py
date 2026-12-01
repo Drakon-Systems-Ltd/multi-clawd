@@ -7,7 +7,7 @@ ADVISORY ONLY. Read this before relying on the check:
 - The workflow (.github/workflows/goalpost-guard.yml) is PR-owned and is not a
   trust anchor. GitHub takes the job definition from the PR side, so loading
   this script from the base commit protects the script, not the job. The check
-  catches our own agents' mistakes. It is not a control against a writer who
+  catches accidental weakening of tests and CI. It is not a control against a writer who
   edits the workflow.
 - It runs report-only on pull_request with contents: read and is not a
   required check.

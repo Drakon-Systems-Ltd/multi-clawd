@@ -1,7 +1,7 @@
 # ADVISORY ONLY. This workflow is PR-owned (it triggers on pull_request, so GitHub
 # runs the job definition from the PR side). It is not a trust anchor: loading the
 # guard script from the base commit protects the script, not this job. The check
-# catches our own agents' mistakes; it is not a control against a writer who edits
+# catches accidental weakening of tests and CI; it is not a control against a writer who edits
 # this file. The PR that first adds it is not scanned. Report-only, not a required check.
 name: goalpost-guard
 on:
