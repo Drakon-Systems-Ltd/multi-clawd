@@ -189,14 +189,18 @@ export function chooseRetryAccount(params: {
   allowOverdueProbe?: boolean;
 }): RetryAccount | undefined {
   const verdicts: PoolVerdict[] = [];
-  for (const account of params.roster) {
-    const state = params.readState(account.stateFile);
-    const health = classifyAccountHealth(
-      state,
-      params.options ?? {},
-      params.nowMs,
-      params.modelId,
-    );
+  // #221: while any sibling's organisation has disabled subscription access
+  // the pool is held, and a hop is the same automatic move to another
+  // account that the hold refuses at launch. The turn is passed through with
+  // the refusal it met; nothing is killed and no session is moved. Checked
+  // for the whole roster first, so a healthy sibling listed ahead of the
+  // denied one is not taken either.
+  const healths = params.roster.map((account) =>
+    classifyAccountHealth(params.readState(account.stateFile), params.options ?? {}, params.nowMs, params.modelId),
+  );
+  if (healths.some((h) => h.orgAccessDenied)) return undefined;
+  for (const [index, account] of params.roster.entries()) {
+    const health = healths[index];
     // `no_data` is eligible on purpose: an account that has never run is the
     // normal state of a standby, and refusing it would leave the pool with
     // nothing to fail over to on the very first limit it meets.

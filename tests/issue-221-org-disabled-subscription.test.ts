@@ -22,6 +22,7 @@ import {
   orgAccessDeniedMembers,
 } from "../src/health";
 import { createDirectOrderController } from "../src/direct-sync";
+import { gatherDirectStatus } from "../src/direct-report";
 import { chooseRetryAccount, RETRY_ROSTER_ENV } from "../src/retry-plan";
 import { readHistory } from "../src/history";
 import { renderExplanation } from "../src/explain-core";
@@ -278,11 +279,28 @@ describe("an organisation-denied account holds the pool; it is not benched and r
   });
 
   test("only an observed success ends it: a later failure keeps the cause, an ok record clears it", () => {
-    const later = recordCredentialFailure(disabled("claw1"), "Not logged in · Please run /login", NOW + 60_000);
-    expect(later.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: NOW + 60_000 });
-    expect(classifyAccountHealth(later, {}, NOW + 120_000, MODEL).orgAccessDenied).toBe(true);
+    const later = mergeHealthStates(
+      disabled("claw1"),
+      recordCredentialFailure({ accountId: "claw1", windows: {} }, "Not logged in · Please run /login", NOW + 60_000),
+    );
+    expect(later.credential).toEqual({
+      status: "failed",
+      reason: "Not logged in · Please run /login",
+      cause: "org_access_disabled",
+      causeSeenAt: NOW,
+      seenAt: NOW + 60_000,
+    });
+    expect(parseStoredState(JSON.stringify(later))?.credential).toEqual(later.credential);
+    const health = classifyAccountHealth(later, {}, NOW + 120_000, MODEL);
+    expect(health).toMatchObject({ verdict: "credential_failed", orgAccessDenied: true, observedAt: NOW });
+    // The denial keeps its own time; the later failure is named after it.
+    expect(health.reason).toContain("reported 2m ago that this account's organization has disabled");
+    expect(health.reason).toContain("Its login was also rejected 1m ago: Not logged in · Please run /login");
+    expect(health.reason).toContain("it may need `multi-clawd login` before the probe can succeed");
     const ok: AccountHealthState = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: NOW + 60_000 } };
-    expect(classifyAccountHealth(mergeHealthStates(disabled("claw1"), ok), {}, NOW + 120_000, MODEL).verdict).not.toBe("credential_failed");
+    const lifted = mergeHealthStates(disabled("claw1"), ok);
+    expect(lifted.credential).toEqual({ status: "ok", seenAt: NOW + 60_000, liftedCauseAt: NOW });
+    expect(classifyAccountHealth(lifted, {}, NOW + 120_000, MODEL).verdict).not.toBe("credential_failed");
     // After a clear, a new ordinary failure is ordinary again.
     const afterClear = recordCredentialFailure(ok, "Not logged in · Please run /login", NOW + 180_000);
     expect(afterClear.credential?.cause).toBeUndefined();
@@ -349,8 +367,8 @@ describe("an organisation-denied account holds the pool; it is not benched and r
     const doctor = readFileSync(join(ROOT, "scripts", "doctor.mjs"), "utf8");
     expect(doctor).toContain(`${literal}.test(recorded.reason)`);
     expect(doctor).toContain('recorded.cause === "org_access_disabled"');
-    expect(doctor).toContain("so the pool is STOPPED ");
-    expect(doctor).toContain("(logging in again does not lift this)");
+    expect(doctor).toContain("member of is stopped and does not route to another account on its own");
+    expect(doctor).toContain("(logging in again does not ");
   });
 
   test("the wording check and the record check read only this refusal", () => {
@@ -366,20 +384,58 @@ describe("an organisation-denied account holds the pool; it is not benched and r
     expect(isOrgAccessDenial({ status: "failed", reason: ORG_DISABLED_TEXT, seenAt: NOW })).toBe(true);
   });
 
-  test("an in-turn hop from another account never lands on it", () => {
+  test("a turn already in flight is not hopped to a sibling while a roster member is denied", () => {
     const states: Record<string, AccountHealthState | undefined> = {
       "/s/claw1.json": disabled("claw1", NOW - 30 * 86_400_000),
       "/s/claw3.json": undefined,
+      "/s/claw4.json": expired("claw4"),
     };
-    const roster = [
-      { id: "claw1", stateFile: "/s/claw1.json", env: {} },
-      { id: "claw3", stateFile: "/s/claw3.json", env: {} },
-    ];
+    const entry = (id: string) => ({ id, stateFile: `/s/${id}.json`, env: {} });
     const readState = (file: string) => states[file];
-    expect(chooseRetryAccount({ roster, readState, modelId: MODEL, nowMs: NOW })?.id).toBe("claw3");
-    // Alone in the roster it is not taken, however old the record is: no
-    // overdue re-test exists for it.
-    expect(chooseRetryAccount({ roster: roster.slice(0, 1), readState, modelId: MODEL, nowMs: NOW })).toBeUndefined();
+    const pick = (ids: string[]) => chooseRetryAccount({ roster: ids.map(entry), readState, modelId: MODEL, nowMs: NOW })?.id;
+    // Never onto the denied account, and not past it to a healthy one
+    // either, whichever comes first in the roster.
+    expect(pick(["claw1", "claw3"])).toBeUndefined();
+    expect(pick(["claw3", "claw1"])).toBeUndefined();
+    expect(pick(["claw1"])).toBeUndefined();
+    // Without a denied member the hop is what it always was: the healthy
+    // sibling, past an ordinary dead login.
+    expect(pick(["claw3"])).toBe("claw3");
+    expect(pick(["claw4", "claw3"])).toBe("claw3");
+  });
+
+  test("the direct-route report plans no order while a member is denied, so no command can write one", async () => {
+    // A placeholder reference shape only; nothing resolves it.
+    const DIRECT_REF = { source: "exec", provider: "vault", id: "op://Vault/Item/field" };
+    const stored = ["anthropic:claw1", "anthropic:claw2"];
+    const run = async (args: string[]) => {
+      if (args[2] === "list") {
+        return { code: 0, stderr: "", stdout: JSON.stringify({ profiles: stored.map((id) => ({ id, provider: "anthropic" })) }) };
+      }
+      if (args[3] === "get") return { code: 0, stderr: "", stdout: JSON.stringify({ order: stored }) };
+      return { code: 1, stdout: "", stderr: "unexpected" };
+    };
+    const gather = (health: Record<string, AccountHealthState | undefined>) =>
+      gatherDirectStatus({
+        accounts: [
+          { id: "claw1", oauthTokenRef: DIRECT_REF, direct: true },
+          { id: "claw2", oauthTokenRef: DIRECT_REF, direct: true },
+        ],
+        poolAccounts: ["claw1", "claw2"],
+        agentId: "main",
+        runner: run,
+        readHealth: (id) => health[id],
+        healthOptions: {},
+        nowMs: NOW + 60_000,
+        skipCooldowns: true,
+      });
+    const held = await gather({ claw1: disabled("claw1") });
+    expect(held?.heldBy).toEqual(["claw1"]);
+    expect(held?.pendingOrder).toBeUndefined();
+    // The same pool with an ordinary dead login does plan the sibling first.
+    const ordinary = await gather({ claw1: expired("claw1") });
+    expect(ordinary?.heldBy).toEqual([]);
+    expect(ordinary?.pendingOrder).toEqual(["anthropic:claw2", "anthropic:claw1"]);
   });
 
   test("the direct route writes no order and no sticky entry while a member is denied, and resumes after", async () => {

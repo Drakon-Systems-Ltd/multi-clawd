@@ -448,6 +448,15 @@ async function direct(args = []) {
           console.log(`  ⚠️  agent ${agent}: order not checked (${status?.errors.join("; ") ?? "no status"})`);
           continue;
         }
+        if (status.heldBy?.length) {
+          // #221: not written, and not a failure of this command.
+          console.log(
+            `  ⏸  agent ${agent}: anthropic order left unchanged — ${status.heldBy.join(", ")} refused by ` +
+              `${status.heldBy.length === 1 ? "its" : "their"} organization (subscription access disabled); ` +
+              `the pool does not rotate around that`,
+          );
+          continue;
+        }
         if (!status.pendingOrder) {
           console.log(`  ✅ agent ${agent}: anthropic order already in pool-health order`);
           continue;
@@ -473,6 +482,12 @@ async function direct(args = []) {
     console.log(`${DIM}agent ${agent}${RESET}`);
     console.log(ec.renderDirectSection(status.explain, Date.now()).join("\n"));
     for (const v of status.verdicts) console.log(`  health ${v.accountId}: ${v.verdict}`);
+    if (status.heldBy?.length) {
+      console.log(
+        `  ⏸  order held: ${status.heldBy.join(", ")} refused by ${status.heldBy.length === 1 ? "its" : "their"} ` +
+          `organization (subscription access disabled) — nothing is reordered until that is resolved`,
+      );
+    }
     if (status.pendingOrder) {
       console.log(`  ⏳ pending order (the gateway applies it within a minute, or run \`multi-clawd direct sync\`):`);
       console.log(`     ${status.pendingOrder.join(" → ")}`);
@@ -1096,8 +1111,8 @@ async function login() {
       // #221: signing in does not show that the organisation allows access.
       console.log(
         `\n  ⚠ ${acc.id} is still marked as refused by its organization (subscription access for Claude Code ` +
-          `disabled), and the pool stays stopped. Signing in does not lift this: once the admin has enabled ` +
-          `access, prove it with \`multi-clawd doctor --probe\`.`,
+          `disabled). Signing in does not lift this, and a pool it is an enabled member of stays stopped: ` +
+          `once the admin has enabled access, prove it with \`multi-clawd doctor --probe\`.`,
       );
     }
   } catch {

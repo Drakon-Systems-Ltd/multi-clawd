@@ -21,6 +21,7 @@
  */
 import {
   isOrgAccessDenial,
+  orgDenialSeenAt,
   modelWindowApplies,
   modelWindowKey,
   type AccountHealthState,
@@ -369,13 +370,33 @@ export function credentialFailureFor(
   // launch this cause must not get. No `resumeAt`: there is no time at which
   // it ends.
   if (isOrgAccessDenial(credential)) {
+    const deniedAt = orgDenialSeenAt(credential) ?? credential.seenAt;
+    if (deniedAt === credential.seenAt) {
+      return {
+        verdict: "credential_failed",
+        observedAt: deniedAt,
+        orgAccessDenied: true,
+        reason:
+          `the Claude CLI reported ${ageText} ago that this account's organization has disabled ` +
+          `Claude subscription access for Claude Code${detail} — ${ORG_ACCESS_DENIED_REMEDY}`,
+      };
+    }
+    // The login has failed again since, for another reason. The denial still
+    // stands (a failure is not a success), but `reason` and `seenAt` now
+    // describe the later failure, so the two are told apart: the denial with
+    // its own time, then what happened after and what that may need.
+    const deniedAge = Math.max(0, nowMs - deniedAt);
+    const deniedAgeText =
+      deniedAge < 90 * 60000 ? `${Math.round(deniedAge / 60000)}m` : `${Math.round(deniedAge / 3600000)}h`;
     return {
       verdict: "credential_failed",
-      observedAt: credential.seenAt,
+      observedAt: deniedAt,
       orgAccessDenied: true,
       reason:
-        `the Claude CLI reported ${ageText} ago that this account's organization has disabled ` +
-        `Claude subscription access for Claude Code${detail} — ${ORG_ACCESS_DENIED_REMEDY}`,
+        `the Claude CLI reported ${deniedAgeText} ago that this account's organization has disabled ` +
+        `Claude subscription access for Claude Code — ${ORG_ACCESS_DENIED_REMEDY}. ` +
+        `Its login was also rejected ${ageText} ago${detail}, so it may need \`multi-clawd login\` ` +
+        `before the probe can succeed`,
     };
   }
   if (age <= CREDENTIAL_FAILED_TTL_MS) {

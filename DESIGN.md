@@ -638,7 +638,11 @@ dimension:
     use the stored cause, not the capped `reason` excerpt, so a long prefix
     cannot turn the record into an ordinary dead login. A later failure on
     the same account (an expired session, the login probe's re-stamp) keeps
-    the cause; only an observed success ends it.
+    the cause, with the denial's own time in `causeSeenAt`, whichever order
+    two processes' writes are merged in; only an observed success ends it.
+    The success records which denial it ended (`liftedCauseAt`), so a copy
+    of that denial still held in a long-lived process's memory cannot be
+    merged back in.
   - *No expiry.* The record has no hard-exclusion window and never becomes
     `credential_unverified`, so the pool never spends a launch re-testing
     the account on its own.
@@ -648,21 +652,24 @@ dimension:
     written, on the launch after the refusal and on every later one. The
     refused turn itself is forwarded to the host unchanged and is not
     retried in-turn, as for any auth failure. Sessions already running are
-    not touched. The direct-route loop likewise leaves the `anthropic`
-    profile order as it is. The heartbeat re-reads member state, so the
-    alert appears without waiting for a refused launch and ends when the
-    cause does.
+    not touched, and a turn in flight on another account that then meets a
+    limit is passed through rather than hopped to a sibling. The
+    direct-route loop likewise leaves the `anthropic` profile order as it
+    is, and `multi-clawd direct sync` writes none. The heartbeat re-reads
+    member state, so the alert appears without waiting for a refused launch
+    and ends when the cause does; earlier alerts about the denied account's
+    login are retired with it.
   - *What lifts it.* A real, non-error result from a launch on that account
     started after the denial was recorded — in practice
     `multi-clawd doctor --probe`, once the organisation's admin has enabled
-    access. `multi-clawd login` does not: a sign-in succeeding says nothing
+    access. The probe runs the account's own backend, so where
+    `agents.defaults.modelPolicy.allow` is set it needs `<account>/*` in it. `multi-clawd login` does not: a sign-in succeeding says nothing
     about the organisation's setting. Time does not. The operator can also
     take the account out of the pool (`pool.accounts[].disabled: true`),
     which is their decision to make and not one the pool makes for them.
   - *What it does not cover.* An account's own backend (`<account>/…` in the
     host's chain) is an explicit route the operator configured and is not
-    held. An in-turn hop from another account for a limit never lands on a
-    denied account. Only the past-due *wording* under the same kind is left
+    held. Only the past-due *wording* under the same kind is left
     unclassified, not every past-due account.
   `explain`, `doctor`, `login` and the alert all say that logging in again
   does not lift it and name the admin and `doctor --probe`.

@@ -369,6 +369,29 @@ function poolHeldText(
 }
 
 /**
+ * Raise the hold alert and retire the alerts it supersedes (#221). While the
+ * pool is held no launch reaches the sweeps that normally end them, so
+ * without this an earlier "account is unproven — fix with `multi-clawd
+ * login`" for the denied account, or an "every account is exhausted" whose
+ * windows have since reset, would keep reaching the operator beside the hold
+ * and contradict it. Alerts about OTHER members' logins are left alone: they
+ * are still true and still need their own fix.
+ */
+function raisePoolHeldAlert(
+  poolId: string,
+  held: ReadonlyArray<{ id: string; health: { reason?: string } }>,
+): string {
+  const text = poolHeldText(poolId, held);
+  raiseAlert({ key: `${POOL_HELD_ALERT_PREFIX}${poolId}`, severity: "error", text });
+  for (const v of held) alertState = clearAlert(alertState, `credential:${poolId}:${v.id}`);
+  alertState = clearAlert(alertState, `pool-credentials:${poolId}`);
+  for (const key of alertKeysWithPrefix(alertState, `pool-exhausted:${poolId}:`)) {
+    alertState = clearAlert(alertState, key);
+  }
+  return text;
+}
+
+/**
  * The hold alert says what is true NOW (#221), like the billing alert. The
  * denial is recorded by the shim during a turn, and the hold ends on a turn
  * the operator runs outside the pool — neither passes through the pool's
@@ -389,7 +412,7 @@ function reconcilePoolHeldAlert(nowMs: number): void {
     const health = credentialFailureFor(readHealthState(id), nowMs);
     if (health?.orgAccessDenied) held.push({ id, health });
   }
-  if (held.length > 0) raiseAlert({ key, severity: "error", text: poolHeldText(source.poolId, held) });
+  if (held.length > 0) raisePoolHeldAlert(source.poolId, held);
   else alertState = clearAlert(alertState, key);
 }
 
@@ -1756,16 +1779,16 @@ export function registerPoolBackend(
     // Checked before anything else and before any state is written: no
     // sticky entry is moved, no rotation is journalled, no account is
     // re-tested, and a session already running is not touched — this only
-    // declines to start a new launch. It ends when a turn the operator runs
+    // declines to start a new launch. (A turn already in flight is not
+    // hopped to a sibling either: retry-plan.ts `chooseRetryAccount`.) It ends when a turn the operator runs
     // on that account succeeds (`doctor --probe`), or when the operator takes
     // the account out of the pool (`pool.accounts[].disabled`); never with
     // time, and never because of `multi-clawd login`.
     const heldKey = `${POOL_HELD_ALERT_PREFIX}${poolId}`;
     const held = orgAccessDeniedMembers(verdicts);
     if (held.length > 0) {
-      const text = poolHeldText(poolId, held);
+      const text = raisePoolHeldAlert(poolId, held);
       logger.error(`[multi-clawd] ${text}`);
-      raiseAlert({ key: heldKey, severity: "error", text });
       throw new Error(`[multi-clawd] ${text}`);
     }
     alertState = clearAlert(alertState, heldKey);

@@ -212,30 +212,64 @@ describe("a pool with an organisation-denied member stops and notifies (#221)", 
     expect((await launchOutcome()).error).toContain("pool clawd: stopped");
   });
 
-  test("a later ordinary failure on the same account does not replace the denial", async () => {
+  test("a later ordinary failure on the same account does not replace the denial, whichever way it is folded", async () => {
     const t0 = Date.now() - 2 * 3600_000;
     const onDisk = { accountId: "claw1", windows: {}, credential: recorded(ORG_DISABLED_TEXT, t0) } as never;
-    // Recorded on top of the state a process already holds (the login probe)…
+    // Recording stamps only what was just seen; the merge against the
+    // persisted record is what keeps the denial (the login probe's re-stamp).
     const restamped = recordCredentialFailure(onDisk, "login probe found no credential", t0 + 60_000);
-    expect(restamped.credential).toMatchObject({ status: "failed", cause: "org_access_disabled" });
-    // …and merged from a process that never saw the denial (another shim).
+    expect(restamped.credential?.cause).toBeUndefined();
+    expect(mergeHealthStates(onDisk, restamped).credential).toMatchObject({
+      status: "failed",
+      cause: "org_access_disabled",
+      causeSeenAt: t0,
+      seenAt: t0 + 60_000,
+    });
+    // A process that never saw the denial (another shim), folded either way
+    // round: as the newer live write, and as the snapshot an older delta
+    // carrying the denial arrives over.
     const fresh = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000);
-    expect(fresh.credential?.cause).toBeUndefined();
+    const expected = { status: "failed", cause: "org_access_disabled", causeSeenAt: t0, seenAt: t0 + 120_000 };
     const merged = mergeHealthStates(onDisk, fresh);
-    expect(merged.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: t0 + 120_000 });
+    expect(merged.credential).toMatchObject(expected);
+    expect(mergeHealthStates(fresh, onDisk).credential).toMatchObject(expected);
 
     writeState("claw1", merged.credential as never);
     writeState("claw2");
-    expect((await launchOutcome()).error).toContain("pool clawd: stopped");
+    const outcome = await launchOutcome();
+    expect(outcome.error).toContain("pool clawd: stopped");
+    // The alert tells the denial from the failure that came after it.
+    expect(outcome.error).toContain("Its login was also rejected");
+    expect(outcome.error).toContain("multi-clawd doctor --probe");
   });
 
-  test("a denial held only in a process's memory does not come back over a newer record on disk", () => {
+  test("a denial that a success ended does not come back from another process's memory", () => {
     const t0 = Date.now() - 3600_000;
     const stale = { accountId: "claw1", windows: {}, credential: recorded(ORG_DISABLED_TEXT, t0) } as never;
-    const cleared = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: t0 + 60_000 } } as never;
-    expect(mergeHealthStates(cleared, stale).credential).toEqual({ status: "ok", seenAt: t0 + 60_000 });
-    const laterFailure = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000);
-    expect(mergeHealthStates(laterFailure, stale).credential?.cause).toBeUndefined();
+    // The success that lifts it remembers which denial it ended.
+    const cleared = mergeHealthStates(stale, {
+      accountId: "claw1",
+      windows: {},
+      credential: { status: "ok", seenAt: t0 + 60_000 },
+    } as never);
+    expect(cleared.credential).toEqual({ status: "ok", seenAt: t0 + 60_000, liftedCauseAt: t0 });
+    expect(mergeHealthStates(cleared, stale).credential).toEqual(cleared.credential);
+    // A later ordinary failure stays ordinary, even when the stale copy is
+    // merged in afterwards…
+    const later = mergeHealthStates(
+      cleared,
+      recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000),
+    );
+    expect(later.credential).toMatchObject({ status: "failed", seenAt: t0 + 120_000, liftedCauseAt: t0 });
+    expect(later.credential?.cause).toBeUndefined();
+    expect(mergeHealthStates(later, stale).credential?.cause).toBeUndefined();
+    // …while a denial observed after the lift holds again.
+    const again = mergeHealthStates(later, {
+      accountId: "claw1",
+      windows: {},
+      credential: recorded(ORG_DISABLED_TEXT, t0 + 180_000),
+    } as never);
+    expect(again.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: t0 + 180_000 });
   });
 
   test("`multi-clawd login` does not lift it; an ordinary dead login is still cleared by it", async () => {
@@ -270,6 +304,20 @@ describe("a pool with an organisation-denied member stops and notifies (#221)", 
     expect(heldAlerts()).toEqual([]);
     expect(await launchAccount()).toBe("claw1");
     expect(heldAlerts()).toEqual([]);
+  });
+
+  test("an earlier alert about the same account does not sit beside the hold and contradict it", async () => {
+    writeState("claw1", recorded(SESSION_EXPIRED, Date.now() - 16 * 60_000));
+    writeState("claw2");
+    expect(await launchAccount()).toBe("claw2");
+    expect(pendingOperatorAlerts(Date.now()) ?? "").toContain("Fix with `multi-clawd login claw1`.");
+
+    writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 1000));
+    expect((await launchOutcome()).error).toContain("pool clawd: stopped");
+    const alerts = pendingOperatorAlerts(Date.now()) ?? "";
+    expect(alerts).toContain("pool clawd: stopped");
+    expect(alerts).not.toContain("multi-clawd login claw1");
+    expect(alerts).not.toMatch(/account "claw1" is (excluded|unproven)/);
   });
 
   test("an account the operator took out of the pool does not hold it", async () => {

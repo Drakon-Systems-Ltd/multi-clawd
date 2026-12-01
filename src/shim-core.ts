@@ -111,6 +111,19 @@ export interface CredentialHealth {
    * dead login and rotate to a sibling. Only on `failed` records.
    */
   cause?: CredentialFailureCause;
+  /**
+   * When the denial named by `cause` was itself observed, where that is not
+   * `seenAt`: a later failure on the same account re-stamps `reason` and
+   * `seenAt` but does not end the denial, so the denial's own time is kept
+   * here. Absent on a record that IS the denial's observation.
+   */
+  causeSeenAt?: number;
+  /**
+   * The time of the newest denial that an observed success has ended. Kept on
+   * the "ok" record and on whatever follows it, so a copy of that denial
+   * still held in another process's memory cannot be merged back in.
+   */
+  liftedCauseAt?: number;
   seenAt: number;
 }
 
@@ -280,7 +293,9 @@ export function parseStoredState(raw: string): AccountHealthState | undefined {
       // round-trip; an unknown value is dropped like any malformed field.
       if (c.status === "failed" && c.cause === ORG_ACCESS_DISABLED_CAUSE) {
         credential.cause = ORG_ACCESS_DISABLED_CAUSE;
+        if (typeof c.causeSeenAt === "number") credential.causeSeenAt = c.causeSeenAt;
       }
+      if (typeof c.liftedCauseAt === "number") credential.liftedCauseAt = c.liftedCauseAt;
     }
   }
   // Same tolerance for the billing record (#126).
@@ -363,17 +378,10 @@ export function mergeHealthStates(
   let credential = disk.credential;
   if (live.credential && (!credential || live.credential.seenAt >= credential.seenAt)) {
     credential = live.credential;
-    // #221: a newer FAILURE does not end an organisation denial already on
-    // disk — only an observed success does. Without this, a later ordinary
-    // failure on the same account (an expired session, the login probe's
-    // re-stamp) would replace the denial with a plain dead-login record,
-    // which expires into a re-test and lets the pool rotate to a sibling.
-    // Carried from disk only: a denial that exists solely in this process's
-    // memory while disk holds something newer was superseded there.
-    if (credential.status === "failed" && !isOrgAccessDenial(credential) && isOrgAccessDenial(disk.credential)) {
-      credential = { ...credential, cause: ORG_ACCESS_DISABLED_CAUSE };
-    }
   }
+  // #221: the newer record wins as before, and then the organisation denial
+  // either side knows about is settled against it (see reconcileOrgDenial).
+  credential = reconcileOrgDenial(credential, credential === live.credential ? disk.credential : live.credential);
   if (
     now !== undefined &&
     credential?.status === "ok" &&
@@ -1010,6 +1018,53 @@ export function isSubscriptionAccessDisabledReason(reason: string | undefined): 
   return typeof reason === "string" && ORG_ACCESS_DISABLED_RE.test(reason);
 }
 
+/** When the denial a record carries was observed; undefined when it carries none. */
+export function orgDenialSeenAt(credential: CredentialHealth | undefined): number | undefined {
+  return isOrgAccessDenial(credential) ? (credential!.causeSeenAt ?? credential!.seenAt) : undefined;
+}
+
+/**
+ * Settle the organisation denial (#221) between the record that won a merge
+ * and the one that lost it. The winner keeps its status, reason and time;
+ * this only decides whether a denial rides on it.
+ *
+ * - An "ok" winner is an observed success: it ends every denial the loser
+ *   carries, and remembers the newest one it ended (`liftedCauseAt`).
+ * - A "failed" winner does NOT end a denial. A later ordinary failure on the
+ *   same account (an expired session, the login probe's re-stamp) would
+ *   otherwise turn the record into a plain dead login, which expires into a
+ *   re-test and lets the pool rotate to a sibling. The denial is carried
+ *   whichever side it arrives from, so the order two processes' writes are
+ *   folded in does not matter.
+ * - The exception is a denial that a success has already ended: a copy of it
+ *   still held in a long-lived process's memory must not come back. That is
+ *   what `liftedCauseAt` is for — a denial no newer than it stays ended.
+ */
+function reconcileOrgDenial(
+  winner: CredentialHealth | undefined,
+  other: CredentialHealth | undefined,
+): CredentialHealth | undefined {
+  if (!winner || !other || winner === other) return winner;
+  const newest = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.max(a, b);
+  let lifted = newest(winner.liftedCauseAt, other.liftedCauseAt);
+  const denial = newest(orgDenialSeenAt(winner), orgDenialSeenAt(other));
+  const { cause: _cause, causeSeenAt: _causeSeenAt, liftedCauseAt: _lifted, ...base } = winner;
+  if (winner.status === "ok") {
+    lifted = newest(lifted, denial);
+    return lifted === undefined ? base : { ...base, liftedCauseAt: lifted };
+  }
+  // An older success on the losing side ended any denial that preceded it.
+  if (other.status === "ok" && denial !== undefined && denial <= other.seenAt) lifted = newest(lifted, denial);
+  const stands = denial !== undefined && (lifted === undefined || denial > lifted);
+  return {
+    ...base,
+    ...(stands ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),
+    ...(stands && denial !== base.seenAt ? { causeSeenAt: denial } : {}),
+    ...(lifted === undefined ? {} : { liftedCauseAt: lifted }),
+  };
+}
+
 /**
  * Does this stored credential record say the account's organisation has
  * disabled subscription access (#221)? The stored cause decides. The wording
@@ -1191,9 +1246,11 @@ export function recordCredentialFailure(
   now: number,
   cause?: CredentialFailureCause,
 ): AccountHealthState {
-  // #221: an organisation denial already on this account outlives any later
-  // failure; only an observed success ends it (see mergeHealthStates).
-  const denial = cause === ORG_ACCESS_DISABLED_CAUSE || isOrgAccessDenial(state.credential);
+  // #221: only a denial seen NOW is stamped here. One already on the account
+  // is not copied from `state`, which may be a stale in-memory view: the
+  // merge against the persisted record decides whether it still stands
+  // (reconcileOrgDenial).
+  const denial = cause === ORG_ACCESS_DISABLED_CAUSE;
   return {
     ...state,
     updatedAt: now,

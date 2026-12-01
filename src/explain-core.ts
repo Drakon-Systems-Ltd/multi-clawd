@@ -329,7 +329,9 @@ export function renderExplanation(model: ExplainModel): string {
       // an organisation denial, and the pool is not excluding the account
       // and carrying on, it is stopped.
       const word = h.orgAccessDenied
-        ? "ACCESS DISABLED BY ITS ORGANIZATION — the pool is stopped until this is resolved"
+        ? `ACCESS DISABLED BY ITS ORGANIZATION${
+            model.pool?.accounts.includes(h.id) ? " — the pool is stopped until this is resolved" : ""
+          }`
         : (VERDICT_WORDS[h.verdict] ?? h.verdict);
       lines.push(`  ${h.id}: ${model.accounts.find((a) => a.id === h.id)?.disabled ? "disabled by operator" : word}${h.detail ? ` — ${h.detail}` : ""}`);
       lines.push(

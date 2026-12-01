@@ -49,8 +49,14 @@ export interface DirectStatus {
   agentId: string;
   explain: ExplainDirect;
   verdicts: Array<{ accountId: string; profileId: string; verdict: HealthVerdict; sevenDayResetsAt?: number; utilization?: number; disabled?: boolean }>;
-  /** The order the gateway loop would write now; undefined = already in force. */
+  /** The order the gateway loop would write now; undefined = already in force, or held. */
   pendingOrder?: string[];
+  /**
+   * Enabled members whose organisation has disabled subscription access
+   * (#221). Non-empty means the order is held: the gateway loop writes
+   * nothing, and neither may `direct sync`.
+   */
+  heldBy: string[];
   unusable: UnusableProfile[];
   errors: string[];
 }
@@ -111,8 +117,16 @@ export async function gatherDirectStatus(params: {
     else errors.push(`models status ${safeCliError(status)}`);
   }
 
+  // #221: the same hold the gateway loop applies (direct-sync.ts tick). No
+  // order is planned, so nothing downstream can announce or write one.
+  const heldBy = members
+    .filter((m) => !m.disabled)
+    .filter((m) => classifyAccountHealth(params.readHealth(m.accountId), params.healthOptions, params.nowMs).orgAccessDenied)
+    .map((m) => m.accountId);
   let pendingOrder: string[] | undefined;
-  if (snapshot && members.some((m) => !m.disabled)) {
+  if (heldBy.length > 0) {
+    pendingOrder = undefined;
+  } else if (snapshot && members.some((m) => !m.disabled)) {
     pendingOrder = planAgentOrder({
       members: verdicts,
       snapshot,
@@ -137,6 +151,7 @@ export async function gatherDirectStatus(params: {
     agentId: params.agentId,
     verdicts,
     pendingOrder,
+    heldBy,
     unusable,
     errors,
     explain: {

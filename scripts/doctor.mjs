@@ -510,9 +510,10 @@ for (const account of accounts) {
         recorded.reason ? ` (${recorded.reason})` : ""
       } and no successful turn has been seen since — ` +
         (accessDisabled
-          ? "its organization has disabled Claude subscription access for Claude Code, so the pool is STOPPED " +
-            "and will not route to another account on its own; ask the organization's admin to enable access, " +
-            "then prove it with `multi-clawd doctor --probe` (logging in again does not lift this)"
+          ? "its organization has disabled Claude subscription access for Claude Code; a pool it is an enabled " +
+            "member of is stopped and does not route to another account on its own. Ask the organization's " +
+            "admin to enable access, then prove it with `multi-clawd doctor --probe` (logging in again does not " +
+            `lift this; where agents.defaults.modelPolicy.allow is set, the probe needs \`${account.id}/*\` in it)`
           : `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
             `\`multi-clawd doctor --probe\``),
     );
@@ -1063,6 +1064,13 @@ if (accounts.some((a) => a && a.direct !== undefined && a.direct !== false)) {
       }
       if (directRoute.manageOrder === false) {
         note(`agent ${agentId}: order management is off (directRoute.manageOrder: false)`);
+      } else if (status.heldBy?.length) {
+        // #221: the order is deliberately not moved; do not promise a change.
+        bad(
+          `agent ${agentId}: anthropic order is held — ${status.heldBy.join(", ")} ${status.heldBy.length === 1 ? "is" : "are"} ` +
+            `refused by ${status.heldBy.length === 1 ? "its" : "their"} organization (subscription access disabled); ` +
+            `nothing is reordered until that is resolved`,
+        );
       } else if (status.pendingOrder) {
         warn(
           `agent ${agentId}: anthropic order is not in pool-health order yet — the gateway applies ${status.pendingOrder.join(" → ")} within a minute once this version is loaded (or run \`multi-clawd direct sync\`)`,
