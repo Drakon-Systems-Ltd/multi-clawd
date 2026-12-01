@@ -1708,12 +1708,17 @@ export function registerPoolBackend(
         .join("; ");
       // #221: when every member carries the subscription-access refusal there
       // is no login to redo, and each member's own reason names the remedy.
-      const noLoginFix = verdicts.every((v) => credentialFixHint(v.id, v.health.reason) === "");
+      // In a mixed pool only the members a login can fix are named for it.
+      const loginFixable = verdicts
+        .filter((v) => credentialFixHint(v.id, v.health.reason) !== "")
+        .map((v) => v.id);
       const text =
         `pool ${poolId}: every account's login is rejected by the Claude CLI — ` +
-        (noLoginFix
+        (loginFixable.length === 0
           ? "logging in again will not fix this"
-          : "re-authenticate with `multi-clawd login <account>`") +
+          : loginFixable.length === verdicts.length
+            ? "re-authenticate with `multi-clawd login <account>`"
+            : `re-authenticate ${loginFixable.join(", ")} with \`multi-clawd login <account>\``) +
         `. ${detail}`;
       logger.error(`[multi-clawd] ${text}`);
       raiseAlert({ key: `pool-credentials:${poolId}`, severity: "error", text });

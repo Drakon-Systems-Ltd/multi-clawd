@@ -328,7 +328,7 @@ export function renderExplanation(model: ExplainModel): string {
       // login that signing in again cannot fix; its detail names the remedy.
       const word =
         h.verdict === "credential_failed" && isSubscriptionAccessDisabledReason(h.detail)
-          ? "LOGIN REJECTED — excluded from the pool; logging in again will not fix this"
+          ? "LOGIN REJECTED — excluded from the pool"
           : (VERDICT_WORDS[h.verdict] ?? h.verdict);
       lines.push(`  ${h.id}: ${model.accounts.find((a) => a.id === h.id)?.disabled ? "disabled by operator" : word}${h.detail ? ` — ${h.detail}` : ""}`);
       lines.push(

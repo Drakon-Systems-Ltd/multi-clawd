@@ -7,7 +7,7 @@
  */
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, sep } from "node:path";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 
 // Hoisted above the import of index.ts: healthStateFile() resolves through
@@ -37,6 +37,10 @@ function recordedReason(text: string): string {
 
 function writeState(accountId: string, credential?: Record<string, unknown>): void {
   const file = healthStateFile(accountId);
+  // Fail closed: never write a fixture anywhere but the throwaway directory.
+  if (!home.dir || !file.startsWith(home.dir + sep)) {
+    throw new Error(`state file resolved outside the test directory: ${file}`);
+  }
   mkdirSync(join(file, ".."), { recursive: true });
   writeFileSync(
     file,
@@ -82,9 +86,17 @@ async function launchAccount(): Promise<string | undefined> {
 
 beforeEach(() => {
   home.dir = mkdtempSync(join(tmpdir(), "mc-221-pool-"));
+  // The state directory does not come from homedir() alone: OPENCLAW_HOME,
+  // OPENCLAW_STATE_DIR and OPENCLAW_CONFIG_PATH take precedence when the
+  // suite is run from a shell that has them set, and would point these tests
+  // at a real installation. Pin all three inside the throwaway directory.
+  vi.stubEnv("OPENCLAW_HOME", home.dir);
+  vi.stubEnv("OPENCLAW_STATE_DIR", join(home.dir, ".openclaw"));
+  vi.stubEnv("OPENCLAW_CONFIG_PATH", join(home.dir, ".openclaw", "openclaw.json"));
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   rmSync(home.dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });
@@ -129,7 +141,11 @@ describe("pooled launch and alert for a subscription-access refusal (#221)", () 
     );
     expect(error).toContain("every account's login is rejected by the Claude CLI — logging in again will not fix this.");
     expect(error).not.toContain("multi-clawd login");
-    expect(pendingOperatorAlerts(Date.now()) ?? "").not.toContain("multi-clawd login");
+    // The alert raised for it, read on its own line: other alerts in this
+    // module's state belong to other tests.
+    const raised = (pendingOperatorAlerts(Date.now()) ?? "").split("\n").filter((l) => l.includes("every account's login"));
+    expect(raised).toHaveLength(1);
+    expect(raised[0]).not.toContain("multi-clawd login");
   });
 
   test("with a dead login beside it, the hard error still names the login command", async () => {
@@ -139,8 +155,23 @@ describe("pooled launch and alert for a subscription-access refusal (#221)", () 
       () => undefined,
       (err: unknown) => String(err),
     );
-    expect(error).toContain("re-authenticate with `multi-clawd login <account>`");
+    // Only the account a login can fix is named for it.
+    expect(error).toContain("re-authenticate claw2 with `multi-clawd login <account>`");
+    expect(error).not.toContain("re-authenticate with `multi-clawd login <account>`");
     expect(error).toContain("logging in again will not fix this; once access is enabled for the account");
+  });
+
+  test("with every account an ordinary dead login, the hard error is worded as it always was", async () => {
+    const credential = { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 };
+    writeState("claw1", credential);
+    writeState("claw2", credential);
+    const error = await launchAccount().then(
+      () => undefined,
+      (err: unknown) => String(err),
+    );
+    expect(error).toContain(
+      "every account's login is rejected by the Claude CLI — re-authenticate with `multi-clawd login <account>`.",
+    );
   });
 
   test("an ordinary rejected login keeps the login advice it always had", async () => {
