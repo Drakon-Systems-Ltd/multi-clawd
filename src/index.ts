@@ -62,6 +62,7 @@ import {
   billingRefusalFor,
   classifyAccountHealth,
   credentialFailureFor,
+  credentialFixHint,
   lastAuthSuccessAt,
   overdueProbeAccount,
   pickPoolAccountForLaunch,
@@ -1837,7 +1838,7 @@ export function registerPoolBackend(
           severity: "error",
           text: `pool ${poolId}: account "${v.id}" is excluded — ${
             v.health.reason ?? "its login was rejected by the Claude CLI"
-          }. Fix with \`multi-clawd login ${v.id}\`.`,
+          }.${credentialFixHint(v.id, v.health.reason)}`,
         });
       } else if (v.health.verdict === "credential_unverified") {
         // Same key, same latch: past the hard exclusion is not recovery. The
@@ -1847,7 +1848,7 @@ export function registerPoolBackend(
           severity: "error",
           text: `pool ${poolId}: account "${v.id}" is unproven — ${
             v.health.reason ?? "its login was last rejected by the Claude CLI"
-          }. Fix with \`multi-clawd login ${v.id}\`.`,
+          }.${credentialFixHint(v.id, v.health.reason)}`,
         });
       } else {
         alertState = clearAlert(alertState, key);

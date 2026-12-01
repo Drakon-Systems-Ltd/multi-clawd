@@ -623,6 +623,33 @@ dimension:
   match: a rotation that resumes a CLI session living in the previous account's
   config dir fails that way, and benching the account just rotated *to* would
   be exactly backwards.
+- **Disabled subscription access is a refused login (#221).** The CLI's
+  "Your organization has disabled Claude subscription access for Claude Code"
+  (wording from the public 2.1.333 build) means the account cannot serve any
+  model until that is changed outside the pool, so it is recorded as a
+  credential failure and the next launch goes to a sibling. It is matched by
+  wording, with the organisation as the subject, because the typed kind on
+  the notice (`oauth_org_not_allowed`) is also used with other texts and the
+  terminal result carries no kind. If a later build rewords it, the refusal
+  is forwarded unrecorded, as it was before. Two limits on what the wording
+  proves: it is that build's default text for the kind, printed whenever the
+  plan is not known to be Pro or Max, so the cause may be something other
+  than an admin's setting; and only the past-due *wording* is left
+  unclassified, not every past-due account. Either way the account is
+  refused and signing in again does not change that, so this one cause gets
+  its own remedy text: the account's health reason (shown by `explain`) and
+  the per-account alert say that logging in again will not fix it and name
+  `multi-clawd doctor --probe` as the proof once access is back, instead of
+  the login command. (`explain`'s one-line verdict heading and `doctor`'s own
+  credential line are shared by every rejected login and still mention
+  re-authentication beside that reason.) The record
+  behaves like any other credential failure otherwise. `multi-clawd login`
+  still clears it (the sign-in itself succeeds), after which the next turn is
+  refused and recorded again; and after access is restored the account comes
+  back on a successful turn — `doctor --probe`, or the re-test selection makes
+  when no proven account can serve — not on a timer. As with every auth
+  failure the turn itself is not retried in the shim: the stream and exit
+  code reach the host unchanged and the host's chain decides.
 - **Credential health persists beside the windows**, in the same per-account
   state file, with the same newer-`seenAt`-wins merge. Clearing writes an
   explicit `ok` record rather than deleting the field — a deletion would lose
@@ -698,8 +725,10 @@ the in-turn retry never fired.
 - **Measured and left alone (same CLI source).** `account_on_hold` is emitted
   only behind a remote feature flag, so it is not relied on. A past-due
   subscription is reported under `oauth_org_not_allowed`, a kind the CLI also
-  uses for an organisation that disabled OAuth — the two differ only by
-  wording, so neither is classified. `api_error: "model_requires_usage_credits"`
+  uses for an organisation that disabled subscription access — the two differ
+  only by wording, so the kind is never matched and the past-due case is not
+  classified. The organisation wording is recognised as a credential failure
+  (#221, under "Credential health" above). `api_error: "model_requires_usage_credits"`
   (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
   refusal — a limit, not an account fault — and stays on the limit/transient
   paths.

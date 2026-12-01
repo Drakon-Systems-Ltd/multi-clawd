@@ -19,7 +19,12 @@
  *   headroom (lowest fresh utilization) serves, so a pool that is near its
  *   limit everywhere runs out of the fullest account last, not first (#93).
  */
-import { modelWindowApplies, modelWindowKey, type AccountHealthState } from "./shim-core.js";
+import {
+  isSubscriptionAccessDisabledReason,
+  modelWindowApplies,
+  modelWindowKey,
+  type AccountHealthState,
+} from "./shim-core.js";
 import { spreadBefore } from "./spread.js";
 
 export type HealthVerdict =
@@ -349,11 +354,16 @@ export function credentialFailureFor(
   const age = Math.max(0, nowMs - credential.seenAt);
   const ageText = age < 90 * 60000 ? `${Math.round(age / 60000)}m` : `${Math.round(age / 3600000)}h`;
   const detail = credential.reason ? `: ${credential.reason}` : "";
+  // #221: logging in again does nothing for a subscription-access refusal, so
+  // the remedy named here must not send the operator to do it.
+  const accessDisabled = isSubscriptionAccessDisabledReason(credential.reason);
   if (age <= CREDENTIAL_FAILED_TTL_MS) {
     return {
       verdict: "credential_failed",
       resumeAt: credential.seenAt + CREDENTIAL_FAILED_TTL_MS,
-      reason: `login rejected by the Claude CLI ${ageText} ago${detail} — re-authenticate this account`,
+      reason:
+        `login rejected by the Claude CLI ${ageText} ago${detail} — ` +
+        (accessDisabled ? SUBSCRIPTION_ACCESS_REMEDY : "re-authenticate this account"),
     };
   }
   // Past the hard exclusion, but nothing has shown the login works again: the
@@ -363,8 +373,29 @@ export function credentialFailureFor(
     observedAt: credential.seenAt,
     reason:
       `login rejected by the Claude CLI ${ageText} ago${detail} and not proven since — ` +
-      `re-authenticate, or prove it with \`multi-clawd doctor --probe\``,
+      (accessDisabled
+        ? SUBSCRIPTION_ACCESS_REMEDY
+        : `re-authenticate, or prove it with \`multi-clawd doctor --probe\``),
   };
+}
+
+/** What to do about a subscription-access refusal (#221). Never "log in again". */
+const SUBSCRIPTION_ACCESS_REMEDY =
+  "logging in again will not fix this; once access is enabled for the account, " +
+  "prove it with `multi-clawd doctor --probe`";
+
+/**
+ * The closing sentence of an alert about one account's rejected login, with
+ * its leading space, or nothing. `healthReason` is that account's
+ * `AccountHealth.reason`, which carries the recorded failure text. The usual
+ * fix is to log in again. A subscription-access refusal (#221) is the
+ * exception: its reason already names the remedy, and adding the login
+ * command would have the operator sign in, un-bench the account and lose the
+ * next turn to the same refusal.
+ */
+export function credentialFixHint(accountId: string, healthReason: string | undefined): string {
+  if (isSubscriptionAccessDisabledReason(healthReason)) return "";
+  return ` Fix with \`multi-clawd login ${accountId}\`.`;
 }
 
 /**

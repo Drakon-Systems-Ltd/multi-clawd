@@ -945,7 +945,36 @@ export function parseSuccessResult(line: string): boolean {
  * session that lives in the PREVIOUS account's config dir also fails with a
  * session-expiry — that is a lost conversation, not a dead credential, and
  * recording it would wrongly exclude the freshly rotated-to account.
+ *
+ * #221: subscription access for Claude Code is switched off for the account.
+ * Wording from the public 2.1.333 build: "Your organization has disabled
+ * Claude subscription access for Claude Code · Use an Anthropic API key
+ * instead, or ask your admin to enable access". The login cannot serve any
+ * model until that is changed outside the pool, so it is recorded on the
+ * credential dimension like any other refused login. Matched by WORDING, not
+ * by the typed kind the notice carries (`oauth_org_not_allowed`): that build
+ * uses the same kind with other texts (a past-due Pro/Max subscription, a
+ * Console sign-in that is not a Console account) and the terminal `result`
+ * record carries no kind at all. Those other texts are deliberately left as
+ * they were (see #126 below). Note that this text is the build's DEFAULT for
+ * the kind: it is what the CLI prints whenever the plan is not known to be
+ * Pro or Max, so it does not prove an admin's decision — only that the
+ * account is refused and that logging in again will not change it. The
+ * subject ("organization has disabled") is required so that other things an
+ * organisation can disable do not match.
  */
+const ORG_ACCESS_DISABLED_RE = /organi[sz]ation has disabled .{0,40}subscription access/i;
+
+/**
+ * Is a recorded credential-failure reason (or any text carrying one) the
+ * subscription-access refusal (#221)? The surfaces that tell the operator how
+ * to fix a rejected login ask this, because the usual fix — log in again —
+ * does nothing for this one.
+ */
+export function isSubscriptionAccessDisabledReason(reason: string | undefined): boolean {
+  return typeof reason === "string" && ORG_ACCESS_DISABLED_RE.test(reason);
+}
+
 const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /oauth (session|token) (has )?(expired|been revoked)/i,
   /failed to authenticate/i,
@@ -954,6 +983,7 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /please run \/login/i,
   /not logged in/i,
   /unauthori[sz]ed/i,
+  ORG_ACCESS_DISABLED_RE,
 ];
 
 /** Longest failure-reason snippet persisted to the state file. */
@@ -970,7 +1000,7 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
   // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
   if (
-    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token)/i.test(
+    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access)/i.test(
       line,
     )
   ) {
@@ -1018,7 +1048,10 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
 //   - a past-due SUBSCRIPTION ("Claude Code can't use your Claude
 //     subscription, usually because a payment is past due …") is reported
 //     under the kind `oauth_org_not_allowed`, which the CLI also uses for an
-//     organisation that disabled OAuth; the two differ only by wording.
+//     organisation that disabled subscription access; the two differ only by
+//     wording. The "organization has disabled" wording is a credential
+//     failure, recognised in AUTH_FAILURE_PATTERNS (#221); the past-due
+//     wording is not classified.
 //   - `api_error: "model_requires_usage_credits"` (kind `rate_limit`, 429):
 //     the model runs on usage credits for this account and they are off or
 //     used up. Model-scoped and reset-bearing — a limit, not an account
