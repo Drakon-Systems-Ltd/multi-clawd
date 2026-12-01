@@ -119,6 +119,30 @@ describe("pooled launch and alert for a subscription-access refusal (#221)", () 
     expect(alerts).not.toContain("re-authenticate");
   });
 
+  test("with every account refused this way, the hard error does not name the login command", async () => {
+    const credential = { status: "failed", reason: recordedReason(ORG_DISABLED_TEXT), seenAt: Date.now() - 60_000 };
+    writeState("claw1", credential);
+    writeState("claw2", credential);
+    const error = await launchAccount().then(
+      () => undefined,
+      (err: unknown) => String(err),
+    );
+    expect(error).toContain("every account's login is rejected by the Claude CLI — logging in again will not fix this.");
+    expect(error).not.toContain("multi-clawd login");
+    expect(pendingOperatorAlerts(Date.now()) ?? "").not.toContain("multi-clawd login");
+  });
+
+  test("with a dead login beside it, the hard error still names the login command", async () => {
+    writeState("claw1", { status: "failed", reason: recordedReason(ORG_DISABLED_TEXT), seenAt: Date.now() - 60_000 });
+    writeState("claw2", { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 });
+    const error = await launchAccount().then(
+      () => undefined,
+      (err: unknown) => String(err),
+    );
+    expect(error).toContain("re-authenticate with `multi-clawd login <account>`");
+    expect(error).toContain("logging in again will not fix this; once access is enabled for the account");
+  });
+
   test("an ordinary rejected login keeps the login advice it always had", async () => {
     writeState("claw1", { status: "failed", reason: recordedReason(SESSION_EXPIRED), seenAt: Date.now() - 60_000 });
     writeState("claw2");

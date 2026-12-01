@@ -22,6 +22,7 @@ import {
 } from "../src/health";
 import { chooseRetryAccount, RETRY_ROSTER_ENV } from "../src/retry-plan";
 import { readHistory } from "../src/history";
+import { renderExplanation } from "../src/explain-core";
 import { SESSION_DIRS_ENV } from "../src/session-handover";
 import { cleanShimEnv } from "./shim-env";
 
@@ -247,6 +248,38 @@ describe("an organisation-disabled account is benched and a healthy sibling is r
     expect(credentialFixHint("claw1", undefined)).toBe(" Fix with `multi-clawd login claw1`.");
     const unverified = credentialFailureFor(expired, NOW + CREDENTIAL_FAILED_TTL_MS + 60_000)!;
     expect(unverified.reason).toContain("re-authenticate, or prove it with `multi-clawd doctor --probe`");
+  });
+
+  test("explain's verdict line does not say re-authenticate for it, and still does for a dead login", () => {
+    const expired = recordCredentialFailure(
+      { accountId: "claw2", windows: {} },
+      "Failed to authenticate: OAuth session expired and could not be refreshed",
+      NOW,
+    );
+    const out = renderExplanation({
+      accounts: [{ id: "claw1" }, { id: "claw2" }],
+      pool: { id: "clawd", accounts: ["claw1", "claw2"] },
+      health: [
+        { id: "claw1", verdict: "credential_failed", detail: credentialFailureFor(disabled("claw1"), NOW + 60_000)!.reason },
+        { id: "claw2", verdict: "credential_failed", detail: credentialFailureFor(expired, NOW + 60_000)!.reason },
+      ],
+      nowMs: NOW + 60_000,
+    });
+    const line = (id: string) => out.split("\n").find((l) => l.includes(`${id}: LOGIN REJECTED`))!;
+    expect(line("claw1")).toContain("logging in again will not fix this");
+    expect(line("claw1")).toContain("ask your admin to enable access");
+    expect(line("claw1")).not.toMatch(/re-authenticate/i);
+    expect(line("claw2")).toContain("excluded from the pool until it is re-authenticated");
+  });
+
+  test("doctor's credential line uses the same pattern and the same remedy", () => {
+    // doctor.mjs carries the pattern as a literal (it may run against an older
+    // dist); this keeps the two copies from drifting apart.
+    const literal = "/organi[sz]ation has disabled .{0,40}subscription access/i";
+    expect(readFileSync(join(ROOT, "src", "shim-core.ts"), "utf8")).toContain(`const ORG_ACCESS_DISABLED_RE = ${literal};`);
+    const doctor = readFileSync(join(ROOT, "scripts", "doctor.mjs"), "utf8");
+    expect(doctor).toContain(`${literal}.test(recorded.reason)`);
+    expect(doctor).toContain("logging in again will not fix this; once access is enabled for the account, prove it with ");
   });
 
   test("the reason check reads only this refusal", () => {
