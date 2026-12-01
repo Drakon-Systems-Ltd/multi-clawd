@@ -71,6 +71,44 @@ export type MaterializedRetry = { account: RetryAccount } | { error: string };
 export const RETRY_ROSTER_ENV = "MULTI_CLAWD_RETRY_ACCOUNTS";
 
 /**
+ * JSON array of the state-file paths of EVERY enabled pool member (#221),
+ * the launched account included. Paths only. The retry roster cannot answer
+ * "is the pool held?": it leaves out the launched account and any member
+ * whose credential is a secret reference, so a denial on one of those would
+ * be invisible to an in-turn hop. Like the roster, it is the shim's business
+ * and is removed from the child's environment.
+ */
+export const POOL_STATE_FILES_ENV = "MULTI_CLAWD_POOL_STATE_FILES";
+
+export function parsePoolStateFiles(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The pool members whose organisation has disabled subscription access
+ * (#221), by account id, read from their state files. Non-empty means the
+ * pool is held and a turn in flight must not be moved to another account.
+ */
+export function orgDeniedPoolMembers(
+  stateFiles: readonly string[],
+  readState: (stateFile: string) => AccountHealthState | undefined,
+  nowMs: number,
+): string[] {
+  const denied: string[] = [];
+  for (const file of stateFiles) {
+    const state = readState(file);
+    if (classifyAccountHealth(state, {}, nowMs).orgAccessDenied) denied.push(state?.accountId ?? file);
+  }
+  return denied;
+}
+
+/**
  * Credential env vars that belong to the account being LEFT. Anything here is
  * cleared before the sibling's own env is applied: a stale CLAUDE_CONFIG_DIR
  * (or a token from a token-based account) would otherwise decide the retry's

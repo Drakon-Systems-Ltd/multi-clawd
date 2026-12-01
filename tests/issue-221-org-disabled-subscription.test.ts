@@ -23,7 +23,13 @@ import {
 } from "../src/health";
 import { createDirectOrderController } from "../src/direct-sync";
 import { gatherDirectStatus } from "../src/direct-report";
-import { chooseRetryAccount, RETRY_ROSTER_ENV } from "../src/retry-plan";
+import {
+  chooseRetryAccount,
+  orgDeniedPoolMembers,
+  parsePoolStateFiles,
+  POOL_STATE_FILES_ENV,
+  RETRY_ROSTER_ENV,
+} from "../src/retry-plan";
 import { readHistory } from "../src/history";
 import { renderExplanation } from "../src/explain-core";
 import { SESSION_DIRS_ENV } from "../src/session-handover";
@@ -299,7 +305,7 @@ describe("an organisation-denied account holds the pool; it is not benched and r
     expect(health.reason).toContain("it may need `multi-clawd login` before the probe can succeed");
     const ok: AccountHealthState = { accountId: "claw1", windows: {}, credential: { status: "ok", seenAt: NOW + 60_000 } };
     const lifted = mergeHealthStates(disabled("claw1"), ok);
-    expect(lifted.credential).toEqual({ status: "ok", seenAt: NOW + 60_000, liftedCauseAt: NOW });
+    expect(lifted.credential).toEqual({ status: "ok", seenAt: NOW + 60_000 });
     expect(classifyAccountHealth(lifted, {}, NOW + 120_000, MODEL).verdict).not.toBe("credential_failed");
     // After a clear, a new ordinary failure is ordinary again.
     const afterClear = recordCredentialFailure(ok, "Not logged in · Please run /login", NOW + 180_000);
@@ -402,6 +408,25 @@ describe("an organisation-denied account holds the pool; it is not benched and r
     // sibling, past an ordinary dead login.
     expect(pick(["claw3"])).toBe("claw3");
     expect(pick(["claw4", "claw3"])).toBe("claw3");
+  });
+
+  test("the hold is read from every pool member's state file, not only from the retry roster", () => {
+    const states: Record<string, AccountHealthState | undefined> = {
+      "/s/claw1.json": undefined,
+      "/s/claw2.json": disabled("claw2"),
+      "/s/claw3.json": expired("claw3"),
+    };
+    const readState = (file: string) => states[file];
+    const files = parsePoolStateFiles(JSON.stringify(Object.keys(states)));
+    expect(files).toEqual(["/s/claw1.json", "/s/claw2.json", "/s/claw3.json"]);
+    expect(orgDeniedPoolMembers(files, readState, NOW + 30 * 86_400_000)).toEqual(["claw2"]);
+    states["/s/claw2.json"] = { accountId: "claw2", windows: {}, credential: { status: "ok", seenAt: NOW + 1 } };
+    expect(orgDeniedPoolMembers(files, readState, NOW + 30 * 86_400_000)).toEqual([]);
+    // Absent or malformed input is no list, never a throw.
+    expect(parsePoolStateFiles(undefined)).toEqual([]);
+    expect(parsePoolStateFiles("not json")).toEqual([]);
+    expect(parsePoolStateFiles(JSON.stringify({ a: 1 }))).toEqual([]);
+    expect(parsePoolStateFiles(JSON.stringify(["/s/a.json", 7, ""]))).toEqual(["/s/a.json"]);
   });
 
   test("the direct-route report plans no order while a member is denied, so no command can write one", async () => {
@@ -534,6 +559,7 @@ function envFor(b: Box, account: "claw1" | "claw2", extra: Record<string, string
       },
     ]),
     [SESSION_DIRS_ENV]: JSON.stringify([b.claw1Dir, b.claw2Dir]),
+    [POOL_STATE_FILES_ENV]: JSON.stringify([b.claw1State, b.claw2State]),
     MC221_REFUSE_FOR_ACCOUNT: "claw1",
     ...extra,
   };
@@ -684,12 +710,7 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     const res = runShim(envFor(b, "claw2", { MC221_QUOTE: "1" }));
     expect(res.status).toBe(0);
     expect(res.stderr).toContain("auth recovered for claw2");
-    // The success records which denial it ended, so a stale copy cannot return.
-    expect(readState(b.claw2State).credential).toEqual({
-      status: "ok",
-      seenAt: expect.any(Number),
-      liftedCauseAt: expect.any(Number),
-    });
+    expect(readState(b.claw2State).credential).toEqual({ status: "ok", seenAt: expect.any(Number) });
   });
 
   test("a turn that was already running when the denial was recorded does not lift it", () => {

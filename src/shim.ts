@@ -52,6 +52,7 @@ import {
   createLineScanner,
   isOrgAccessDenial,
   limitFamilyFor,
+  orgDenialSeenAt,
   parseAuthFailure,
   parseBillingRefusal,
   parseRateLimitEvent,
@@ -77,7 +78,10 @@ import {
   materializeRetryAccount,
   parseRetryRoster,
   retryArming,
+  POOL_STATE_FILES_ENV,
   RETRY_ROSTER_ENV,
+  orgDeniedPoolMembers,
+  parsePoolStateFiles,
 } from "./retry-plan.js";
 import {
   eligibleSessionAccount, launchSessionId, readSessionPin, recordSessionPin, SESSION_AFFINITY_ENV,
@@ -254,6 +258,11 @@ const retryRoster = affinity && launchEnv !== process.env
 // process it starts — gets no view of which siblings exist or where their
 // credentials live (retry-plan.ts #2).
 delete process.env[RETRY_ROSTER_ENV];
+// #221: where every enabled pool member keeps its state, for the hold check
+// before an in-turn hop. Paths only, and the shim's business like the roster.
+const poolStateFiles = parsePoolStateFiles(process.env[POOL_STATE_FILES_ENV]);
+delete process.env[POOL_STATE_FILES_ENV];
+delete launchEnv[POOL_STATE_FILES_ENV];
 // #24: a resumed launch can be retried only if its conversation can follow it.
 // Snapshot the transcript NOW — after the ordinary handover, before the child
 // exists — because the child writes to it before it is ever refused. Pool
@@ -561,6 +570,19 @@ function describeCause(cause: RetryCause): string {
 
 function attemptRetry(cause: RetryCause): boolean {
   if (!retryArmed || retryUsed) return false;
+  // #221: the pool is held while a member's organisation has disabled
+  // subscription access, and a hop is the automatic move to another account
+  // that the hold refuses at launch. The refusal this turn met is passed
+  // through as it is; nothing is killed and no session is moved.
+  const heldBy = orgDeniedPoolMembers(poolStateFiles, readSiblingState, Date.now());
+  if (heldBy.length > 0) {
+    process.stderr.write(
+      `[multi-clawd shim] ${describeCause(cause)} on ${accountId}, and the pool is stopped ` +
+        `(${heldBy.join(", ")} refused by ${heldBy.length === 1 ? "its" : "their"} organization) — ` +
+        `not retrying on another account; passing the failure through to the host's chain\n`,
+    );
+    return false;
+  }
   const model = effectiveModelId();
   const target = chooseLaunchableRetryAccount({
     roster: retryRoster,
@@ -816,7 +838,9 @@ function clearRecordedAuthFailureOnSuccess(): void {
     // and neither is a launch that was already running when the denial was
     // recorded, whose answer may predate it. It takes a real, non-error
     // result from a launch started after the denial.
-    if (isOrgAccessDenial(recorded) && (!sawSuccessResult || recorded.seenAt > shimStartedAt)) return;
+    // The denial's OWN time is compared: a later ordinary failure re-stamps
+    // `seenAt` without ending the denial, and must not block the lift.
+    if (isOrgAccessDenial(recorded) && (!sawSuccessResult || (orgDenialSeenAt(recorded) ?? recorded.seenAt) > shimStartedAt)) return;
     state = clearCredentialFailure(state, Date.now());
     persistState();
     process.stderr.write(

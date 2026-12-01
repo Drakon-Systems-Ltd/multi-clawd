@@ -119,11 +119,13 @@ export interface CredentialHealth {
    */
   causeSeenAt?: number;
   /**
-   * The time of the newest denial that an observed success has ended. Kept on
-   * the "ok" record and on whatever follows it, so a copy of that denial
-   * still held in another process's memory cannot be merged back in.
+   * On a `failed` record: when this account's login last SUCCEEDED, as far as
+   * the record knows (the `seenAt` of the "ok" record it replaced). An "ok"
+   * record is its own answer and does not carry the field. It is what lets a
+   * merge tell a denial that still stands from one a success already ended,
+   * in whatever order the records are folded.
    */
-  liftedCauseAt?: number;
+  lastOkAt?: number;
   seenAt: number;
 }
 
@@ -295,7 +297,7 @@ export function parseStoredState(raw: string): AccountHealthState | undefined {
         credential.cause = ORG_ACCESS_DISABLED_CAUSE;
         if (typeof c.causeSeenAt === "number") credential.causeSeenAt = c.causeSeenAt;
       }
-      if (typeof c.liftedCauseAt === "number") credential.liftedCauseAt = c.liftedCauseAt;
+      if (c.status === "failed" && typeof c.lastOkAt === "number") credential.lastOkAt = c.lastOkAt;
     }
   }
   // Same tolerance for the billing record (#126).
@@ -1028,17 +1030,22 @@ export function orgDenialSeenAt(credential: CredentialHealth | undefined): numbe
  * and the one that lost it. The winner keeps its status, reason and time;
  * this only decides whether a denial rides on it.
  *
- * - An "ok" winner is an observed success: it ends every denial the loser
- *   carries, and remembers the newest one it ended (`liftedCauseAt`).
+ * Two facts are tracked, each as the newest time either record knows:
+ * when the organisation denial was observed, and when the login last
+ * succeeded. The denial stands exactly when it is newer than the success.
+ *
  * - A "failed" winner does NOT end a denial. A later ordinary failure on the
  *   same account (an expired session, the login probe's re-stamp) would
  *   otherwise turn the record into a plain dead login, which expires into a
- *   re-test and lets the pool rotate to a sibling. The denial is carried
- *   whichever side it arrives from, so the order two processes' writes are
- *   folded in does not matter.
- * - The exception is a denial that a success has already ended: a copy of it
- *   still held in a long-lived process's memory must not come back. That is
- *   what `liftedCauseAt` is for — a denial no newer than it stays ended.
+ *   re-test and lets the pool rotate to a sibling. So the denial is carried
+ *   onto it, with its own time in `causeSeenAt`.
+ * - A success ends every denial no newer than it. The failed record that
+ *   later replaces the "ok" keeps that time (`lastOkAt`), so a copy of the
+ *   ended denial still held in a long-lived process's memory, or a delta
+ *   that lands late, cannot bring it back.
+ *
+ * Both are maxima over the records seen, so the result does not depend on
+ * the order the records are folded in.
  */
 function reconcileOrgDenial(
   winner: CredentialHealth | undefined,
@@ -1047,21 +1054,18 @@ function reconcileOrgDenial(
   if (!winner || !other || winner === other) return winner;
   const newest = (a: number | undefined, b: number | undefined): number | undefined =>
     a === undefined ? b : b === undefined ? a : Math.max(a, b);
-  let lifted = newest(winner.liftedCauseAt, other.liftedCauseAt);
+  const okAt = (c: CredentialHealth): number | undefined => (c.status === "ok" ? c.seenAt : c.lastOkAt);
+  const { cause: _cause, causeSeenAt: _causeSeenAt, lastOkAt: _lastOkAt, ...base } = winner;
+  // A success is the newest record: nothing older survives it.
+  if (winner.status === "ok") return base;
+  const lastOk = newest(okAt(winner), okAt(other));
   const denial = newest(orgDenialSeenAt(winner), orgDenialSeenAt(other));
-  const { cause: _cause, causeSeenAt: _causeSeenAt, liftedCauseAt: _lifted, ...base } = winner;
-  if (winner.status === "ok") {
-    lifted = newest(lifted, denial);
-    return lifted === undefined ? base : { ...base, liftedCauseAt: lifted };
-  }
-  // An older success on the losing side ended any denial that preceded it.
-  if (other.status === "ok" && denial !== undefined && denial <= other.seenAt) lifted = newest(lifted, denial);
-  const stands = denial !== undefined && (lifted === undefined || denial > lifted);
+  const stands = denial !== undefined && (lastOk === undefined || denial > lastOk);
   return {
     ...base,
     ...(stands ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),
     ...(stands && denial !== base.seenAt ? { causeSeenAt: denial } : {}),
-    ...(lifted === undefined ? {} : { liftedCauseAt: lifted }),
+    ...(lastOk === undefined ? {} : { lastOkAt: lastOk }),
   };
 }
 

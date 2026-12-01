@@ -336,9 +336,22 @@ async function loadDirect(config) {
   const directRoute = pc.directRoute ?? {};
   const agents = Array.isArray(directRoute.agents) && directRoute.agents.length > 0 ? directRoute.agents : ["main"];
   const configOrder = Array.isArray(config?.auth?.order?.anthropic) ? config.auth.order.anthropic : undefined;
+  // #221: read as the gateway does — the snapshot WITH its pending deltas. A
+  // shim that timed out on the state lock publishes what it saw as a delta,
+  // and with the pool stopped nothing else folds it; reading the snapshot
+  // alone would miss an organisation denial and let `direct sync` write the
+  // order the gateway is holding.
+  let journal;
+  try {
+    journal = await import(resolve(__dirname, "..", "dist", "health-journal.js"));
+  } catch {
+    /* older dist: the snapshot is all there is to read */
+  }
   const readHealth = (id) => {
+    const file = join(stateDir, `${id}.json`);
     try {
-      return shim.parseStoredState(rf(join(stateDir, `${id}.json`), "utf8"));
+      if (typeof journal?.readHealthStateFile === "function") return journal.readHealthStateFile(file);
+      return shim.parseStoredState(rf(file, "utf8"));
     } catch {
       return undefined;
     }

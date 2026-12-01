@@ -89,7 +89,7 @@ import {
 } from "./token-resolution.js";
 import { resolveSecretRefValues } from "openclaw/plugin-sdk/secret-ref-runtime";
 import { POOL_HOST_OWNED_TOOLS, resolvePoolExecutionArgs } from "./tool-cap.js";
-import { RETRY_ROSTER_ENV } from "./retry-plan.js";
+import { POOL_STATE_FILES_ENV, RETRY_ROSTER_ENV } from "./retry-plan.js";
 import { SESSION_DIRS_ENV } from "./session-handover.js";
 import { CLAUDE_MANUAL_COMPACTION, declaresManualCompaction } from "./manual-compaction.js";
 import {
@@ -2026,7 +2026,12 @@ export function registerPoolBackend(
     // preference order, minus the account actually launched.
     {
       const roster = buildRetryRoster(members, (launched ?? chosen).id);
-      if (roster.length > 0) env[RETRY_ROSTER_ENV] = JSON.stringify(roster);
+      if (roster.length > 0) {
+        env[RETRY_ROSTER_ENV] = JSON.stringify(roster);
+        // #221: every enabled member's state file, so the shim can see a hold
+        // that began after this launch, whichever member it is on.
+        env[POOL_STATE_FILES_ENV] = JSON.stringify(members.map((m) => healthStateFile(m.id)));
+      }
     }
     // Resume handover: the stored CLI session for this backend may have been
     // written by a different member. The shim sees the session id (argv) and

@@ -87,6 +87,9 @@ const TWO: Account[] = [
   { id: "claw2", configDir: "/tmp/claw2-login" },
 ];
 
+/** The environment the most recent successful launch was prepared with. */
+let lastLaunchEnv: Record<string, string> = {};
+
 async function launchAccount(accounts: Account[] = TWO): Promise<string | undefined> {
   let backend: { id?: string; prepareExecution?: unknown } | undefined;
   const api = {
@@ -105,6 +108,7 @@ async function launchAccount(accounts: Account[] = TWO): Promise<string | undefi
   if (!backend?.prepareExecution) throw new Error("pool backend did not register");
   const prepare = backend.prepareExecution as (ctx: Record<string, unknown>) => Promise<{ env: Record<string, string> }>;
   const { env } = await prepare({ modelId: "clawd/claude-opus-5", workspaceDir: "/tmp/ws" });
+  lastLaunchEnv = env;
   return env.MULTI_CLAWD_ACCOUNT_ID;
 }
 
@@ -246,30 +250,59 @@ describe("a pool with an organisation-denied member stops and notifies (#221)", 
   test("a denial that a success ended does not come back from another process's memory", () => {
     const t0 = Date.now() - 3600_000;
     const stale = { accountId: "claw1", windows: {}, credential: recorded(ORG_DISABLED_TEXT, t0) } as never;
-    // The success that lifts it remembers which denial it ended.
     const cleared = mergeHealthStates(stale, {
       accountId: "claw1",
       windows: {},
       credential: { status: "ok", seenAt: t0 + 60_000 },
     } as never);
-    expect(cleared.credential).toEqual({ status: "ok", seenAt: t0 + 60_000, liftedCauseAt: t0 });
+    expect(cleared.credential).toEqual({ status: "ok", seenAt: t0 + 60_000 });
     expect(mergeHealthStates(cleared, stale).credential).toEqual(cleared.credential);
-    // A later ordinary failure stays ordinary, even when the stale copy is
-    // merged in afterwards…
+    // A later ordinary failure remembers the success it replaced, so it
+    // stays ordinary even when the stale copy is merged in afterwards…
     const later = mergeHealthStates(
       cleared,
       recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000),
     );
-    expect(later.credential).toMatchObject({ status: "failed", seenAt: t0 + 120_000, liftedCauseAt: t0 });
+    expect(later.credential).toMatchObject({ status: "failed", seenAt: t0 + 120_000, lastOkAt: t0 + 60_000 });
     expect(later.credential?.cause).toBeUndefined();
     expect(mergeHealthStates(later, stale).credential?.cause).toBeUndefined();
-    // …while a denial observed after the lift holds again.
+    // …while a denial observed after that success holds again.
     const again = mergeHealthStates(later, {
       accountId: "claw1",
       windows: {},
       credential: recorded(ORG_DISABLED_TEXT, t0 + 180_000),
     } as never);
     expect(again.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: t0 + 180_000 });
+  });
+
+  test("the outcome does not depend on the order the records are folded in", () => {
+    const t0 = Date.now() - 3600_000;
+    const state = (credential: unknown) => ({ accountId: "claw1", windows: {}, credential }) as never;
+    const denial = state(recorded(ORG_DISABLED_TEXT, t0));
+    const ok = state({ status: "ok", seenAt: t0 + 60_000 });
+    const failure = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 120_000) as never;
+    const fold = (records: never[]) => records.reduce((disk, live) => mergeHealthStates(disk, live) as never);
+    const orders = (r: never[]) => [
+      [r[0], r[1], r[2]], [r[0], r[2], r[1]], [r[1], r[0], r[2]], [r[1], r[2], r[0]], [r[2], r[0], r[1]], [r[2], r[1], r[0]],
+    ];
+    // Denied, then a success, then an ordinary failure: the denial is over.
+    for (const order of orders([denial, ok, failure])) {
+      const credential = (fold(order) as { credential: Record<string, unknown> }).credential;
+      expect(credential).toEqual({ status: "failed", reason: SESSION_EXPIRED, seenAt: t0 + 120_000, lastOkAt: t0 + 60_000 });
+    }
+    // A success, then denied, then an ordinary failure: the denial stands.
+    const lateDenial = state(recorded(ORG_DISABLED_TEXT, t0 + 90_000));
+    for (const order of orders([ok, lateDenial, failure])) {
+      const credential = (fold(order) as { credential: Record<string, unknown> }).credential;
+      expect(credential).toEqual({
+        status: "failed",
+        reason: SESSION_EXPIRED,
+        cause: "org_access_disabled",
+        causeSeenAt: t0 + 90_000,
+        seenAt: t0 + 120_000,
+        lastOkAt: t0 + 60_000,
+      });
+    }
   });
 
   test("`multi-clawd login` does not lift it; an ordinary dead login is still cleared by it", async () => {
@@ -355,6 +388,12 @@ describe("pools without a denied member behave as they did (#221)", () => {
     writeState("claw2");
     expect(await launchAccount()).toBe("claw1");
     expect(pendingOperatorAlerts(Date.now()) ?? "").not.toContain("stopped");
+    // The shim is told where every enabled member keeps its state, the
+    // launched one included, so a hold that begins mid-turn is visible to it.
+    expect(JSON.parse(lastLaunchEnv.MULTI_CLAWD_POOL_STATE_FILES)).toEqual([
+      healthStateFile("claw1"),
+      healthStateFile("claw2"),
+    ]);
   });
 
   test("an ordinary rejected login is benched, the sibling serves, and the login advice is unchanged", async () => {

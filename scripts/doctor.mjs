@@ -494,8 +494,11 @@ for (const account of accounts) {
   // its age changes the wording, never the verdict.
   const recorded = readJson(join(STATE_DIR, `${account.id}.json`))?.credential;
   if (recorded?.status === "failed") {
-    const ageMin = Math.max(0, Math.round((Date.now() - recorded.seenAt) / 60000));
-    const age = ageMin < 90 ? `${ageMin}m` : `${Math.round(ageMin / 60)}h`;
+    const ageOf = (at) => {
+      const min = Math.max(0, Math.round((Date.now() - at) / 60000));
+      return min < 90 ? `${min}m` : `${Math.round(min / 60)}h`;
+    };
+    const age = ageOf(recorded.seenAt);
     // #221: an organisation denial. The stored cause decides; the wording is
     // accepted too, as in src/shim-core.ts `isOrgAccessDenial` (the pattern is
     // ORG_ACCESS_DISABLED_RE, kept here as a literal so doctor does not
@@ -510,7 +513,10 @@ for (const account of accounts) {
         recorded.reason ? ` (${recorded.reason})` : ""
       } and no successful turn has been seen since — ` +
         (accessDisabled
-          ? "its organization has disabled Claude subscription access for Claude Code; a pool it is an enabled " +
+          ? (typeof recorded.causeSeenAt === "number" && recorded.causeSeenAt !== recorded.seenAt
+              ? `before that, ${ageOf(recorded.causeSeenAt)} ago, the CLI reported that `
+              : "") +
+            "its organization has disabled Claude subscription access for Claude Code; a pool it is an enabled " +
             "member of is stopped and does not route to another account on its own. Ask the organization's " +
             "admin to enable access, then prove it with `multi-clawd doctor --probe` (logging in again does not " +
             `lift this; where agents.defaults.modelPolicy.allow is set, the probe needs \`${account.id}/*\` in it)`
@@ -1019,9 +1025,19 @@ if (accounts.some((a) => a && a.direct !== undefined && a.direct !== false)) {
         bad(`${m.accountId}: direct token file ${path} unusable — ${String(err?.message ?? err).slice(0, 160)}`);
       }
     }
+    // #221: the snapshot with its pending deltas, as the gateway reads it, so
+    // a denial published as a delta is not missed (see `direct` in cli.mjs).
+    let journal;
+    try {
+      journal = await importDist("health-journal.js", ["readHealthStateFile"], "cli");
+    } catch {
+      /* older dist: the snapshot is all there is to read */
+    }
     const readHealth = (id) => {
+      const file = join(STATE_DIR, `${id}.json`);
       try {
-        return shim.parseStoredState(readFileSync(join(STATE_DIR, `${id}.json`), "utf8"));
+        if (journal) return journal.readHealthStateFile(file);
+        return shim.parseStoredState(readFileSync(file, "utf8"));
       } catch {
         return undefined;
       }

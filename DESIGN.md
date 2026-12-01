@@ -640,9 +640,10 @@ dimension:
     the same account (an expired session, the login probe's re-stamp) keeps
     the cause, with the denial's own time in `causeSeenAt`, whichever order
     two processes' writes are merged in; only an observed success ends it.
-    The success records which denial it ended (`liftedCauseAt`), so a copy
-    of that denial still held in a long-lived process's memory cannot be
-    merged back in.
+    A failed record that replaces an "ok" keeps the time of that success
+    (`lastOkAt`), and a denial stands only while it is newer than the last
+    success, so a copy of an ended denial still held in a long-lived
+    process's memory, or a delta that lands late, cannot bring it back.
   - *No expiry.* The record has no hard-exclusion window and never becomes
     `credential_unverified`, so the pool never spends a launch re-testing
     the account on its own.
@@ -653,7 +654,10 @@ dimension:
     refused turn itself is forwarded to the host unchanged and is not
     retried in-turn, as for any auth failure. Sessions already running are
     not touched, and a turn in flight on another account that then meets a
-    limit is passed through rather than hopped to a sibling. The
+    limit is passed through rather than hopped to a sibling (the shim is
+    given every enabled member's state-file path, `MULTI_CLAWD_POOL_STATE_FILES`,
+    because the retry roster leaves out the launched account and
+    secret-reference members). The
     direct-route loop likewise leaves the `anthropic` profile order as it
     is, and `multi-clawd direct sync` writes none. The heartbeat re-reads
     member state, so the alert appears without waiting for a refused launch
