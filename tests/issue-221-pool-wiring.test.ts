@@ -305,6 +305,26 @@ describe("a pool with an organisation-denied member stops and notifies (#221)", 
     }
   });
 
+  test("a success stamped the same instant as a denial does not end it, whichever is on disk", () => {
+    const t0 = Date.now() - 3600_000;
+    const state = (credential: unknown) => ({ accountId: "claw1", windows: {}, credential }) as never;
+    const denial = state(recorded(ORG_DISABLED_TEXT, t0));
+    const ok = state({ status: "ok", seenAt: t0 });
+    for (const merged of [mergeHealthStates(denial, ok), mergeHealthStates(ok, denial)]) {
+      expect(merged.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", seenAt: t0 });
+      // …and a later ordinary failure keeps it.
+      const later = mergeHealthStates(
+        merged,
+        recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0 + 60_000),
+      );
+      expect(later.credential).toMatchObject({ status: "failed", cause: "org_access_disabled", causeSeenAt: t0 });
+    }
+    // An ordinary failure and a success at the same instant: live wins, as before.
+    const dead = recordCredentialFailure({ accountId: "claw1", windows: {} }, SESSION_EXPIRED, t0) as never;
+    expect(mergeHealthStates(dead, ok).credential?.status).toBe("ok");
+    expect(mergeHealthStates(ok, dead).credential?.status).toBe("failed");
+  });
+
   test("`multi-clawd login` does not lift it; an ordinary dead login is still cleared by it", async () => {
     writeState("claw1", recorded(ORG_DISABLED_TEXT, Date.now() - 60_000));
     writeState("claw2");

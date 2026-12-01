@@ -378,7 +378,17 @@ export function mergeHealthStates(
   // an unresolved auth failure back into a clean bill of health with no
   // success in between. Only observed success ends it.
   let credential = disk.credential;
-  if (live.credential && (!credential || live.credential.seenAt >= credential.seenAt)) {
+  if (
+    live.credential &&
+    (!credential ||
+      live.credential.seenAt > credential.seenAt ||
+      // A tie goes to the live record, as it always has — except that a
+      // success does not end an organisation denial stamped the same instant
+      // (#221). The denial wins a tie in both directions, here and in
+      // reconcileOrgDenial, so the result is the same whichever is on disk.
+      (live.credential.seenAt === credential.seenAt &&
+        !(live.credential.status === "ok" && isOrgAccessDenial(credential))))
+  ) {
     credential = live.credential;
   }
   // #221: the newer record wins as before, and then the organisation denial
@@ -1032,7 +1042,7 @@ export function orgDenialSeenAt(credential: CredentialHealth | undefined): numbe
  *
  * Two facts are tracked, each as the newest time either record knows:
  * when the organisation denial was observed, and when the login last
- * succeeded. The denial stands exactly when it is newer than the success.
+ * succeeded. The denial stands exactly when it is not older than the success.
  *
  * - A "failed" winner does NOT end a denial. A later ordinary failure on the
  *   same account (an expired session, the login probe's re-stamp) would
@@ -1060,7 +1070,9 @@ function reconcileOrgDenial(
   if (winner.status === "ok") return base;
   const lastOk = newest(okAt(winner), okAt(other));
   const denial = newest(orgDenialSeenAt(winner), orgDenialSeenAt(other));
-  const stands = denial !== undefined && (lastOk === undefined || denial > lastOk);
+  // `>=`: at the same instant the denial wins (see the tie rule in
+  // mergeHealthStates); only a success strictly after it ends it.
+  const stands = denial !== undefined && (lastOk === undefined || denial >= lastOk);
   return {
     ...base,
     ...(stands ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),

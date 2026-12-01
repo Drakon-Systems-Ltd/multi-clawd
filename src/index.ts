@@ -988,6 +988,7 @@ export function resolveBackendLaunch(params: {
 /** Shim-only steering vars: meaningless (and the roster private) to a bare claude. */
 const SHIM_ONLY_ENV = [
   RETRY_ROSTER_ENV,
+  POOL_STATE_FILES_ENV,
   SESSION_DIRS_ENV,
   SESSION_AFFINITY_ENV,
   "MULTI_CLAWD_MODEL_OVERRIDE",
@@ -2026,12 +2027,12 @@ export function registerPoolBackend(
     // preference order, minus the account actually launched.
     {
       const roster = buildRetryRoster(members, (launched ?? chosen).id);
-      if (roster.length > 0) {
-        env[RETRY_ROSTER_ENV] = JSON.stringify(roster);
-        // #221: every enabled member's state file, so the shim can see a hold
-        // that began after this launch, whichever member it is on.
-        env[POOL_STATE_FILES_ENV] = JSON.stringify(members.map((m) => healthStateFile(m.id)));
-      }
+      if (roster.length > 0) env[RETRY_ROSTER_ENV] = JSON.stringify(roster);
+      // #221: every enabled member's state file, so the shim can see a hold
+      // that began after this launch, whichever member it is on. Set whether
+      // or not this launch has a roster: a session pin can move the launch to
+      // another member and build a roster of its own from this environment.
+      env[POOL_STATE_FILES_ENV] = JSON.stringify(members.map((m) => healthStateFile(m.id)));
     }
     // Resume handover: the stored CLI session for this backend may have been
     // written by a different member. The shim sees the session id (argv) and
