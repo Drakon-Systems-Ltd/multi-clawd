@@ -671,6 +671,12 @@ dimension:
     about the organisation's setting. Time does not. The operator can also
     take the account out of the pool (`pool.accounts[].disabled: true`),
     which is their decision to make and not one the pool makes for them.
+    Disabling the denied member releases the hold: `registerPoolBackend`
+    builds the roster it classifies with `disabled !== true`, so a member
+    set `disabled: true` is absent from the hold check and from selection,
+    and the pool launches on the members that remain (covered by
+    `tests/issue-221-pool-wiring.test.ts`). The stored denial is not
+    deleted; putting the member back in the pool brings the hold back.
   - *What it does not cover.* An account's own backend (`<account>/…` in the
     host's chain) is an explicit route the operator configured and is not
     held. Only the past-due *wording* under the same kind is left
@@ -701,6 +707,16 @@ dimension:
   or `doctor --probe` (a real turn). The periodic login probe is deliberately
   NOT a clear — it checks credential *sources*, and a present credential
   being a rejected session is the whole failure mode.
+- **What the 14-day retention keeps, checked against `mergeHealthStates`.**
+  The horizon is `PRUNE_AFTER_MS` (14 days), applied after the merge and only
+  when the caller passes `now`. A usage window older than it is dropped. A
+  credential record with `status: "ok"` older than it is dropped too, which is
+  why an account with no recent observation reads as never observed rather
+  than as proven healthy. A credential record with `status: "failed"` is never
+  dropped, at any age: dropping it would turn an unresolved auth failure back
+  into a clean record with no successful turn in between. A billing record is
+  dropped at the same horizon; the reader has already stopped honouring a
+  refusal after its own much shorter cooldown.
 - **All members broken is a hard error, once.** There is no account to rotate
   to and no tier to degrade into, so the pool fails the launch with a single
   error naming re-authentication instead of relaunching the same rejected
