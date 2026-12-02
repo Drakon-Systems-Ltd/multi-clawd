@@ -8,6 +8,21 @@ versioning from v1.0.
 
 ### Fixed
 - Archive verification failures stop the updater even if a later diagnostic reports that ClawHub is unavailable (#206).
+- **An account whose organisation disabled Claude subscription access kept being
+  chosen (#221).** The CLI's "Your organization has disabled Claude subscription
+  access for Claude Code" refusal was forwarded with nothing recorded, so every
+  launch picked the same account again. It is now recorded, and the pool
+  **stops** instead of moving to another account: the refusal can be an
+  administrator's decision, and routing around it is not the pool's call. Every
+  later pooled launch fails with an error naming the account, and an operator
+  alert is raised; nothing is rotated, re-tested or retried, and running
+  sessions are left alone. The hold does not expire and `multi-clawd login`
+  does not lift it. Once the organisation's admin has enabled access, prove it
+  with `multi-clawd doctor --probe`; a successful turn on the account lifts the
+  hold. `explain`, `doctor` and `login` say the same. The refused turn is
+  forwarded to the host unchanged, as for any other auth failure. Only this
+  wording is matched: the CLI's past-due wording, which it reports under the
+  same error kind, is handled as before.
 
 ### Changed
 - **`multi-clawd update` retries from npm only when ClawHub's final error line is

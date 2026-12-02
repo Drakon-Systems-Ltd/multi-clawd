@@ -102,8 +102,42 @@ export interface CredentialHealth {
   status: "failed" | "ok";
   /** Short human-readable failure detail (e.g. the CLI's auth error text). */
   reason?: string;
+  /**
+   * WHY the login is refused, when that changes what the pool may do (#221).
+   * Stored as its own field, decided from the CLI's full text at the moment
+   * it was seen, because `reason` is a capped excerpt: a classification that
+   * had to be re-read from the excerpt would be lost whenever the wording sat
+   * past the cap, and the pool would then treat the account as an ordinary
+   * dead login and rotate to a sibling. Only on `failed` records.
+   */
+  cause?: CredentialFailureCause;
+  /**
+   * When the denial named by `cause` was itself observed, where that is not
+   * `seenAt`: a later failure on the same account re-stamps `reason` and
+   * `seenAt` but does not end the denial, so the denial's own time is kept
+   * here. Absent on a record that IS the denial's observation.
+   */
+  causeSeenAt?: number;
+  /**
+   * On a `failed` record: when this account's login last SUCCEEDED, as far as
+   * the record knows (the `seenAt` of the "ok" record it replaced). An "ok"
+   * record is its own answer and does not carry the field. It is what lets a
+   * merge tell a denial that still stands from one a success already ended,
+   * in whatever order the records are folded.
+   */
+  lastOkAt?: number;
   seenAt: number;
 }
+
+/**
+ * `org_access_disabled`: the Claude CLI reported that the account's
+ * organisation has disabled Claude subscription access for Claude Code. That
+ * can be an administrator's decision, so the pool does not work around it:
+ * while a member carries this cause the pool launches nothing and says why
+ * (health.ts `credentialFailureFor`, index.ts `prepareExecution`).
+ */
+export type CredentialFailureCause = "org_access_disabled";
+export const ORG_ACCESS_DISABLED_CAUSE: CredentialFailureCause = "org_access_disabled";
 
 /**
  * Billing health (#126): whether the provider last refused this account for
@@ -257,6 +291,13 @@ export function parseStoredState(raw: string): AccountHealthState | undefined {
         reason: typeof c.reason === "string" ? c.reason : undefined,
         seenAt: c.seenAt,
       };
+      // Only the one known cause, and only on a failure, survives the
+      // round-trip; an unknown value is dropped like any malformed field.
+      if (c.status === "failed" && c.cause === ORG_ACCESS_DISABLED_CAUSE) {
+        credential.cause = ORG_ACCESS_DISABLED_CAUSE;
+        if (typeof c.causeSeenAt === "number") credential.causeSeenAt = c.causeSeenAt;
+      }
+      if (c.status === "failed" && typeof c.lastOkAt === "number") credential.lastOkAt = c.lastOkAt;
     }
   }
   // Same tolerance for the billing record (#126).
@@ -337,9 +378,22 @@ export function mergeHealthStates(
   // an unresolved auth failure back into a clean bill of health with no
   // success in between. Only observed success ends it.
   let credential = disk.credential;
-  if (live.credential && (!credential || live.credential.seenAt >= credential.seenAt)) {
+  if (
+    live.credential &&
+    (!credential ||
+      live.credential.seenAt > credential.seenAt ||
+      // A tie goes to the live record, as it always has — except that a
+      // success does not end an organisation denial stamped the same instant
+      // (#221). The denial wins a tie in both directions, here and in
+      // reconcileOrgDenial, so the result is the same whichever is on disk.
+      (live.credential.seenAt === credential.seenAt &&
+        !(live.credential.status === "ok" && isOrgAccessDenial(credential))))
+  ) {
     credential = live.credential;
   }
+  // #221: the newer record wins as before, and then the organisation denial
+  // either side knows about is settled against it (see reconcileOrgDenial).
+  credential = reconcileOrgDenial(credential, credential === live.credential ? disk.credential : live.credential);
   if (
     now !== undefined &&
     credential?.status === "ok" &&
@@ -945,7 +999,102 @@ export function parseSuccessResult(line: string): boolean {
  * session that lives in the PREVIOUS account's config dir also fails with a
  * session-expiry — that is a lost conversation, not a dead credential, and
  * recording it would wrongly exclude the freshly rotated-to account.
+ *
+ * #221: subscription access for Claude Code is switched off for the account.
+ * Wording from the public 2.1.333 build: "Your organization has disabled
+ * Claude subscription access for Claude Code · Use an Anthropic API key
+ * instead, or ask your admin to enable access". The login cannot serve any
+ * model until that is changed outside the pool, so it is recorded on the
+ * credential dimension like any other refused login. Matched by WORDING, not
+ * by the typed kind the notice carries (`oauth_org_not_allowed`): that build
+ * uses the same kind with other texts (a past-due Pro/Max subscription, a
+ * Console sign-in that is not a Console account) and the terminal `result`
+ * record carries no kind at all. Those other texts are deliberately left as
+ * they were (see #126 below). Note that this text is the build's DEFAULT for
+ * the kind: it is what the CLI prints whenever the plan is not known to be
+ * Pro or Max, so it does not prove an admin's decision — but it cannot rule
+ * one out either. The pool therefore does not work around it: the failure is
+ * stored with the cause `org_access_disabled`, and while a member carries it
+ * the pool stops and tells the operator instead of choosing a sibling. The
+ * subject ("organization has disabled") is required so that other things an
+ * organisation can disable do not match.
  */
+const ORG_ACCESS_DISABLED_RE = /organi[sz]ation has disabled .{0,40}subscription access/i;
+
+/**
+ * Is this text the subscription-access refusal (#221)? Used on the CLI's FULL
+ * error text when the failure is parsed, to decide the stored cause. Readers
+ * of a stored record ask `isOrgAccessDenial` instead.
+ */
+export function isSubscriptionAccessDisabledReason(reason: string | undefined): boolean {
+  return typeof reason === "string" && ORG_ACCESS_DISABLED_RE.test(reason);
+}
+
+/** When the denial a record carries was observed; undefined when it carries none. */
+export function orgDenialSeenAt(credential: CredentialHealth | undefined): number | undefined {
+  return isOrgAccessDenial(credential) ? (credential!.causeSeenAt ?? credential!.seenAt) : undefined;
+}
+
+/**
+ * Settle the organisation denial (#221) between the record that won a merge
+ * and the one that lost it. The winner keeps its status, reason and time;
+ * this only decides whether a denial rides on it.
+ *
+ * Two facts are tracked, each as the newest time either record knows:
+ * when the organisation denial was observed, and when the login last
+ * succeeded. The denial stands exactly when it is not older than the success.
+ *
+ * - A "failed" winner does NOT end a denial. A later ordinary failure on the
+ *   same account (an expired session, the login probe's re-stamp) would
+ *   otherwise turn the record into a plain dead login, which expires into a
+ *   re-test and lets the pool rotate to a sibling. So the denial is carried
+ *   onto it, with its own time in `causeSeenAt`.
+ * - A success ends every denial no newer than it. The failed record that
+ *   later replaces the "ok" keeps that time (`lastOkAt`), so a copy of the
+ *   ended denial still held in a long-lived process's memory, or a delta
+ *   that lands late, cannot bring it back.
+ *
+ * Both are maxima over the records seen, so the result does not depend on
+ * the order the records are folded in.
+ */
+function reconcileOrgDenial(
+  winner: CredentialHealth | undefined,
+  other: CredentialHealth | undefined,
+): CredentialHealth | undefined {
+  if (!winner || !other || winner === other) return winner;
+  const newest = (a: number | undefined, b: number | undefined): number | undefined =>
+    a === undefined ? b : b === undefined ? a : Math.max(a, b);
+  const okAt = (c: CredentialHealth): number | undefined => (c.status === "ok" ? c.seenAt : c.lastOkAt);
+  const { cause: _cause, causeSeenAt: _causeSeenAt, lastOkAt: _lastOkAt, ...base } = winner;
+  // A success is the newest record: nothing older survives it.
+  if (winner.status === "ok") return base;
+  const lastOk = newest(okAt(winner), okAt(other));
+  const denial = newest(orgDenialSeenAt(winner), orgDenialSeenAt(other));
+  // `>=`: at the same instant the denial wins (see the tie rule in
+  // mergeHealthStates); only a success strictly after it ends it.
+  const stands = denial !== undefined && (lastOk === undefined || denial >= lastOk);
+  return {
+    ...base,
+    ...(stands ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),
+    ...(stands && denial !== base.seenAt ? { causeSeenAt: denial } : {}),
+    ...(lastOk === undefined ? {} : { lastOkAt: lastOk }),
+  };
+}
+
+/**
+ * Does this stored credential record say the account's organisation has
+ * disabled subscription access (#221)? The stored cause decides. The wording
+ * of the stored reason is accepted as well, so a record written without the
+ * field (by hand, or by a build that had the pattern but not the field) is
+ * never read as the weaker, expiring kind of failure.
+ */
+export function isOrgAccessDenial(credential: CredentialHealth | undefined): boolean {
+  return (
+    credential?.status === "failed" &&
+    (credential.cause === ORG_ACCESS_DISABLED_CAUSE || isSubscriptionAccessDisabledReason(credential.reason))
+  );
+}
+
 const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /oauth (session|token) (has )?(expired|been revoked)/i,
   /failed to authenticate/i,
@@ -954,6 +1103,7 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /please run \/login/i,
   /not logged in/i,
   /unauthori[sz]ed/i,
+  ORG_ACCESS_DISABLED_RE,
 ];
 
 /** Longest failure-reason snippet persisted to the state file. */
@@ -966,11 +1116,13 @@ const AUTH_REASON_MAX_CHARS = 200;
  * QUOTING auth text must not trigger. Returns the failing message text so the
  * exclusion is diagnosable later.
  */
-export function parseAuthFailure(line: string): { reason: string } | undefined {
+export function parseAuthFailure(
+  line: string,
+): { reason: string; cause?: CredentialFailureCause } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
   // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
   if (
-    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token)/i.test(
+    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access)/i.test(
       line,
     )
   ) {
@@ -984,7 +1136,12 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   if (r.error === BILLING_REFUSAL_ERROR_KIND) return undefined;
   for (const text of errorRecordTexts(r)) {
     if (AUTH_FAILURE_PATTERNS.some((p) => p.test(text))) {
-      return { reason: text.trim().slice(0, AUTH_REASON_MAX_CHARS) };
+      const reason = text.trim().slice(0, AUTH_REASON_MAX_CHARS);
+      // #221: the cause is decided here, on the whole text, never on the
+      // capped excerpt that is stored beside it.
+      return isSubscriptionAccessDisabledReason(text)
+        ? { reason, cause: ORG_ACCESS_DISABLED_CAUSE }
+        : { reason };
     }
   }
   // #68: the CLI's TYPED error kind for a dead login, whatever the wording.
@@ -1018,7 +1175,10 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
 //   - a past-due SUBSCRIPTION ("Claude Code can't use your Claude
 //     subscription, usually because a payment is past due …") is reported
 //     under the kind `oauth_org_not_allowed`, which the CLI also uses for an
-//     organisation that disabled OAuth; the two differ only by wording.
+//     organisation that disabled subscription access; the two differ only by
+//     wording. The "organization has disabled" wording is a credential
+//     failure, recognised in AUTH_FAILURE_PATTERNS (#221); the past-due
+//     wording is not classified.
 //   - `api_error: "model_requires_usage_credits"` (kind `rate_limit`, 429):
 //     the model runs on usage credits for this account and they are off or
 //     used up. Model-scoped and reset-bearing — a limit, not an account
@@ -1100,13 +1260,20 @@ export function recordCredentialFailure(
   state: AccountHealthState,
   reason: string,
   now: number,
+  cause?: CredentialFailureCause,
 ): AccountHealthState {
+  // #221: only a denial seen NOW is stamped here. One already on the account
+  // is not copied from `state`, which may be a stale in-memory view: the
+  // merge against the persisted record decides whether it still stands
+  // (reconcileOrgDenial).
+  const denial = cause === ORG_ACCESS_DISABLED_CAUSE;
   return {
     ...state,
     updatedAt: now,
     credential: {
       status: "failed",
       reason: reason.slice(0, AUTH_REASON_MAX_CHARS),
+      ...(denial ? { cause: ORG_ACCESS_DISABLED_CAUSE } : {}),
       seenAt: now,
     },
   };

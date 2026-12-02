@@ -623,6 +623,66 @@ dimension:
   match: a rotation that resumes a CLI session living in the previous account's
   config dir fails that way, and benching the account just rotated *to* would
   be exactly backwards.
+- **Disabled subscription access stops the pool (#221).** The CLI's
+  "Your organization has disabled Claude subscription access for Claude Code"
+  (wording from the public 2.1.333 build) is matched by wording, with the
+  organisation as the subject, because the typed kind on the notice
+  (`oauth_org_not_allowed`) is also used with other texts and the terminal
+  result carries no kind. If a later build rewords it, the refusal is
+  forwarded unrecorded, as it was before. The wording is that build's default
+  text for the kind, printed whenever the plan is not known to be Pro or Max,
+  so it does not prove an administrator's decision — and it cannot rule one
+  out. The pool therefore does not work around it:
+  - *Recorded with its cause.* The shim stores the credential failure with
+    `cause: "org_access_disabled"`, decided on the CLI's full text. Readers
+    use the stored cause, not the capped `reason` excerpt, so a long prefix
+    cannot turn the record into an ordinary dead login. A later failure on
+    the same account (an expired session, the login probe's re-stamp) keeps
+    the cause, with the denial's own time in `causeSeenAt`, whichever order
+    two processes' writes are merged in; only an observed success ends it.
+    A failed record that replaces an "ok" keeps the time of that success
+    (`lastOkAt`), and a denial stands only while it is newer than the last
+    success, so a copy of an ended denial still held in a long-lived
+    process's memory, or a delta that lands late, cannot bring it back.
+  - *No expiry.* The record has no hard-exclusion window and never becomes
+    `credential_unverified`, so the pool never spends a launch re-testing
+    the account on its own.
+  - *The pool stops.* While any enabled member carries the cause, the pool's
+    `prepareExecution` raises the `pool-held:<pool>` error alert and throws
+    before it selects: no sibling is chosen, no sticky entry or rotation is
+    written, on the launch after the refusal and on every later one. The
+    refused turn itself is forwarded to the host unchanged and is not
+    retried in-turn, as for any auth failure. Sessions already running are
+    not touched, and a turn in flight on another account that then meets a
+    limit is passed through rather than hopped to a sibling (the shim is
+    given every enabled member's state-file path, `MULTI_CLAWD_POOL_STATE_FILES`,
+    because the retry roster leaves out the launched account and
+    secret-reference members). The
+    direct-route loop likewise leaves the `anthropic` profile order as it
+    is, and `multi-clawd direct sync` writes none. The heartbeat re-reads
+    member state, so the alert appears without waiting for a refused launch
+    and ends when the cause does; earlier alerts about the denied account's
+    login are retired with it.
+  - *What lifts it.* A real, non-error result from a launch on that account
+    started after the denial was recorded — in practice
+    `multi-clawd doctor --probe`, once the organisation's admin has enabled
+    access. The probe runs the account's own backend, so where
+    `agents.defaults.modelPolicy.allow` is set it needs `<account>/*` in it. `multi-clawd login` does not: a sign-in succeeding says nothing
+    about the organisation's setting. Time does not. The operator can also
+    take the account out of the pool (`pool.accounts[].disabled: true`),
+    which is their decision to make and not one the pool makes for them.
+    Disabling the denied member releases the hold: `registerPoolBackend`
+    builds the roster it classifies with `disabled !== true`, so a member
+    set `disabled: true` is absent from the hold check and from selection,
+    and the pool launches on the members that remain (covered by
+    `tests/issue-221-pool-wiring.test.ts`). The stored denial is not
+    deleted; putting the member back in the pool brings the hold back.
+  - *What it does not cover.* An account's own backend (`<account>/…` in the
+    host's chain) is an explicit route the operator configured and is not
+    held. Only the past-due *wording* under the same kind is left
+    unclassified, not every past-due account.
+  `explain`, `doctor`, `login` and the alert all say that logging in again
+  does not lift it and name the admin and `doctor --probe`.
 - **Credential health persists beside the windows**, in the same per-account
   state file, with the same newer-`seenAt`-wins merge. Clearing writes an
   explicit `ok` record rather than deleting the field — a deletion would lose
@@ -647,6 +707,14 @@ dimension:
   or `doctor --probe` (a real turn). The periodic login probe is deliberately
   NOT a clear — it checks credential *sources*, and a present credential
   being a rejected session is the whole failure mode.
+- **What the 14-day retention keeps, checked against `mergeHealthStates`.**
+  The horizon is `PRUNE_AFTER_MS` (14 days), applied after the merge and only
+  when the caller passes `now`. A usage window older than it is dropped. A
+  credential record with `status: "ok"` older than it is dropped too.
+  A credential record with `status: "failed"` is kept regardless of age, so
+  pruning alone cannot clear an unresolved authentication failure. A billing record is
+  dropped at the same horizon; the reader has already stopped honouring a
+  refusal after its own much shorter cooldown.
 - **All members broken is a hard error, once.** There is no account to rotate
   to and no tier to degrade into, so the pool fails the launch with a single
   error naming re-authentication instead of relaunching the same rejected
@@ -698,8 +766,11 @@ the in-turn retry never fired.
 - **Measured and left alone (same CLI source).** `account_on_hold` is emitted
   only behind a remote feature flag, so it is not relied on. A past-due
   subscription is reported under `oauth_org_not_allowed`, a kind the CLI also
-  uses for an organisation that disabled OAuth — the two differ only by
-  wording, so neither is classified. `api_error: "model_requires_usage_credits"`
+  uses for an organisation that disabled subscription access — the two differ
+  only by wording, so the kind is never matched and the past-due case is not
+  classified. The organisation wording is recorded as a credential failure
+  that stops the pool rather than rotating it (#221, under "Credential
+  health" above). `api_error: "model_requires_usage_credits"`
   (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
   refusal — a limit, not an account fault — and stays on the limit/transient
   paths.

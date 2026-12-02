@@ -71,6 +71,44 @@ export type MaterializedRetry = { account: RetryAccount } | { error: string };
 export const RETRY_ROSTER_ENV = "MULTI_CLAWD_RETRY_ACCOUNTS";
 
 /**
+ * JSON array of the state-file paths of EVERY enabled pool member (#221),
+ * the launched account included. Paths only. The retry roster cannot answer
+ * "is the pool held?": it leaves out the launched account and any member
+ * whose credential is a secret reference, so a denial on one of those would
+ * be invisible to an in-turn hop. Like the roster, it is the shim's business
+ * and is removed from the child's environment.
+ */
+export const POOL_STATE_FILES_ENV = "MULTI_CLAWD_POOL_STATE_FILES";
+
+export function parsePoolStateFiles(raw: string | undefined): string[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((v): v is string => typeof v === "string" && v.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * The pool members whose organisation has disabled subscription access
+ * (#221), by account id, read from their state files. Non-empty means the
+ * pool is held and a turn in flight must not be moved to another account.
+ */
+export function orgDeniedPoolMembers(
+  stateFiles: readonly string[],
+  readState: (stateFile: string) => AccountHealthState | undefined,
+  nowMs: number,
+): string[] {
+  const denied: string[] = [];
+  for (const file of stateFiles) {
+    const state = readState(file);
+    if (classifyAccountHealth(state, {}, nowMs).orgAccessDenied) denied.push(state?.accountId ?? file);
+  }
+  return denied;
+}
+
+/**
  * Credential env vars that belong to the account being LEFT. Anything here is
  * cleared before the sibling's own env is applied: a stale CLAUDE_CONFIG_DIR
  * (or a token from a token-based account) would otherwise decide the retry's
@@ -189,14 +227,18 @@ export function chooseRetryAccount(params: {
   allowOverdueProbe?: boolean;
 }): RetryAccount | undefined {
   const verdicts: PoolVerdict[] = [];
-  for (const account of params.roster) {
-    const state = params.readState(account.stateFile);
-    const health = classifyAccountHealth(
-      state,
-      params.options ?? {},
-      params.nowMs,
-      params.modelId,
-    );
+  // #221: while any sibling's organisation has disabled subscription access
+  // the pool is held, and a hop is the same automatic move to another
+  // account that the hold refuses at launch. The turn is passed through with
+  // the refusal it met; nothing is killed and no session is moved. Checked
+  // for the whole roster first, so a healthy sibling listed ahead of the
+  // denied one is not taken either.
+  const healths = params.roster.map((account) =>
+    classifyAccountHealth(params.readState(account.stateFile), params.options ?? {}, params.nowMs, params.modelId),
+  );
+  if (healths.some((h) => h.orgAccessDenied)) return undefined;
+  for (const [index, account] of params.roster.entries()) {
+    const health = healths[index];
     // `no_data` is eligible on purpose: an account that has never run is the
     // normal state of a standby, and refusing it would leave the pool with
     // nothing to fail over to on the very first limit it meets.

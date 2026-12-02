@@ -50,7 +50,9 @@ import {
   clearModelRejection,
   createForwardWriter,
   createLineScanner,
+  isOrgAccessDenial,
   limitFamilyFor,
+  orgDenialSeenAt,
   parseAuthFailure,
   parseBillingRefusal,
   parseRateLimitEvent,
@@ -76,7 +78,10 @@ import {
   materializeRetryAccount,
   parseRetryRoster,
   retryArming,
+  POOL_STATE_FILES_ENV,
   RETRY_ROSTER_ENV,
+  orgDeniedPoolMembers,
+  parsePoolStateFiles,
 } from "./retry-plan.js";
 import {
   eligibleSessionAccount, launchSessionId, readSessionPin, recordSessionPin, SESSION_AFFINITY_ENV,
@@ -253,6 +258,11 @@ const retryRoster = affinity && launchEnv !== process.env
 // process it starts — gets no view of which siblings exist or where their
 // credentials live (retry-plan.ts #2).
 delete process.env[RETRY_ROSTER_ENV];
+// #221: where every enabled pool member keeps its state, for the hold check
+// before an in-turn hop. Paths only, and the shim's business like the roster.
+const poolStateFiles = parsePoolStateFiles(process.env[POOL_STATE_FILES_ENV]);
+delete process.env[POOL_STATE_FILES_ENV];
+delete launchEnv[POOL_STATE_FILES_ENV];
 // #24: a resumed launch can be retried only if its conversation can follow it.
 // Snapshot the transcript NOW — after the ordinary handover, before the child
 // exists — because the child writes to it before it is ever refused. Pool
@@ -361,6 +371,9 @@ function guessLimitResetsAt(): number | undefined {
  * recorded exclusion and the decision NOT to write a success-clear at exit.
  */
 let sawAuthFailure = false;
+// When this shim started (#221): a success only lifts an organisation denial
+// that was recorded BEFORE the launch that succeeded.
+const shimStartedAt = Date.now();
 
 /**
  * Whether this launch was refused for billing (#126). Drives the recorded
@@ -420,7 +433,7 @@ function observeLine(line: string): void {
     const authFailure = parseAuthFailure(line);
     if (authFailure && !sawAuthFailure) {
       sawAuthFailure = true;
-      state = recordCredentialFailure(state, authFailure.reason, Date.now());
+      state = recordCredentialFailure(state, authFailure.reason, Date.now(), authFailure.cause);
       persistState();
       process.stderr.write(
         `[multi-clawd shim] auth failure recorded for ${accountId}: ${authFailure.reason}\n`,
@@ -557,6 +570,19 @@ function describeCause(cause: RetryCause): string {
 
 function attemptRetry(cause: RetryCause): boolean {
   if (!retryArmed || retryUsed) return false;
+  // #221: the pool is held while a member's organisation has disabled
+  // subscription access, and a hop is the automatic move to another account
+  // that the hold refuses at launch. The refusal this turn met is passed
+  // through as it is; nothing is killed and no session is moved.
+  const heldBy = orgDeniedPoolMembers(poolStateFiles, readSiblingState, Date.now());
+  if (heldBy.length > 0) {
+    process.stderr.write(
+      `[multi-clawd shim] ${describeCause(cause)} on ${accountId}, and the pool is stopped ` +
+        `(${heldBy.join(", ")} refused by ${heldBy.length === 1 ? "its" : "their"} organization) — ` +
+        `not retrying on another account; passing the failure through to the host's chain\n`,
+    );
+    return false;
+  }
   const model = effectiveModelId();
   const target = chooseLaunchableRetryAccount({
     roster: retryRoster,
@@ -804,7 +830,17 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
 function clearRecordedAuthFailureOnSuccess(): void {
   if (!stateFile || sawAuthFailure) return;
   try {
-    if (readPersistedState()?.credential?.status !== "failed") return;
+    const recorded = readPersistedState()?.credential;
+    if (recorded?.status !== "failed") return;
+    // #221: an organisation denial holds the whole pool, so the evidence
+    // that lifts it is stricter than for a dead login. A clean exit is not
+    // enough — the CLI can exit 0 having delivered a refusal as its result —
+    // and neither is a launch that was already running when the denial was
+    // recorded, whose answer may predate it. It takes a real, non-error
+    // result from a launch started after the denial.
+    // The denial's OWN time is compared: a later ordinary failure re-stamps
+    // `seenAt` without ending the denial, and must not block the lift.
+    if (isOrgAccessDenial(recorded) && (!sawSuccessResult || (orgDenialSeenAt(recorded) ?? recorded.seenAt) > shimStartedAt)) return;
     state = clearCredentialFailure(state, Date.now());
     persistState();
     process.stderr.write(
