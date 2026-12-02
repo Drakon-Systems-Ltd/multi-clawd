@@ -710,11 +710,9 @@ dimension:
 - **What the 14-day retention keeps, checked against `mergeHealthStates`.**
   The horizon is `PRUNE_AFTER_MS` (14 days), applied after the merge and only
   when the caller passes `now`. A usage window older than it is dropped. A
-  credential record with `status: "ok"` older than it is dropped too, which is
-  why an account with no recent observation reads as never observed rather
-  than as proven healthy. A credential record with `status: "failed"` is never
-  dropped, at any age: dropping it would turn an unresolved auth failure back
-  into a clean record with no successful turn in between. A billing record is
+  credential record with `status: "ok"` older than it is dropped too.
+  A credential record with `status: "failed"` is kept regardless of age, so
+  pruning alone cannot clear an unresolved authentication failure. A billing record is
   dropped at the same horizon; the reader has already stopped honouring a
   refusal after its own much shorter cooldown.
 - **All members broken is a hard error, once.** There is no account to rotate
