@@ -28,6 +28,16 @@ node --version
 If OpenClaw is older than 2026.8.1, stop and tell your human to upgrade first.
 If `claude` is missing: `npm install -g @anthropic-ai/claude-code`.
 
+**What counts as an acceptable `node --version`:** the Node requirement follows
+the OpenClaw release installed on the host, not the development SDK range
+multi-clawd builds against. Look up the Node requirements published for the
+`openclaw --version` you just printed (its install docs / `package.json`) and
+compare the `node --version` output to them. This guide sets no Node version
+floor of its own. If the installed Node is outside what that OpenClaw release
+declares, stop and tell your human to upgrade Node per the OpenClaw install
+docs; do not work around it or change multi-clawd. See the README section
+"Node on the OpenClaw host" for background.
+
 ## 2. Install + configure — one wizard does it
 
 Since v1.2 the package ships its own CLI; it replaces every manual step that
