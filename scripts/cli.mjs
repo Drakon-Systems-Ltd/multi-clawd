@@ -12,7 +12,8 @@
  * commands are just `multi-clawd setup` / `multi-clawd update` / …)
  *
  * `update` wraps the whole upgrade dance — registry version check, the
- * ClawHub install with npm fallback, gateway restart, doctor.
+ * ClawHub install with npm fallback, gateway restart, doctor. The restart is
+ * only ever offered on a terminal: an unattended run defers it (#233).
  */
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, existsSync as existsSyncEarly } from "node:fs";
@@ -97,7 +98,7 @@ const COMMAND_HELP = {
   update: {
     usage: "multi-clawd update",
     flags: [],
-    detail: "  Update the plugin to the latest version.",
+    detail: "  Update the plugin to the latest version.\n  The gateway restart is only offered on a terminal. An unattended run installs\n  and defers it: run `openclaw gateway restart` yourself when no turns are in flight.",
   },
   doctor: {
     usage: "multi-clawd doctor [--probe] [--probe-pool] [--verbose] [--raw] [--preflight]",
@@ -658,9 +659,20 @@ async function update() {
     console.error("\n  ❌ install failed — see output above.");
     process.exit(1);
   }
-  if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
+  // A restart interrupts every running turn, so it needs a person's explicit
+  // answer (#233). Without a terminal there is nobody to give one — and the
+  // caller may itself be a turn running on this gateway — so the restart is
+  // deferred, never defaulted to yes. Input piped to stdin is not an answer.
+  let restarted = false;
+  if (!process.stdin.isTTY) {
+    console.log("\n  ⏸ gateway restart deferred — this run has no terminal, and a restart interrupts running turns");
+    console.log("    (including an assistant or script that started this update).");
+    console.log(`    v${targetVersion} is installed but not loaded. When no turns are in flight, run`);
+    console.log("    `openclaw gateway restart` yourself from a terminal.");
+  } else if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
     const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
-    if (r.status !== 0) console.log("  ⚠ restart failed — run `openclaw gateway restart` yourself.");
+    restarted = r.status === 0;
+    if (!restarted) console.log("  ⚠ restart failed — run `openclaw gateway restart` yourself.");
   } else {
     console.log("  ⏳ remember: the new version loads on the next gateway restart.");
   }
@@ -674,7 +686,8 @@ async function update() {
     process.exit(doc.status ?? 1);
   }
   const updatedSource = trackedInstallRecord(uc);
-  console.log(`\n  ✅ done — now on v${installedVersion(updatedSource?.installPath) ?? updatedSource?.version ?? "?"}`);
+  const nowVersion = installedVersion(updatedSource?.installPath) ?? updatedSource?.version ?? "?";
+  console.log(restarted ? `\n  ✅ done — now on v${nowVersion}` : `\n  ✅ done — v${nowVersion} installed; it loads on the next gateway restart`);
 }
 
 /**

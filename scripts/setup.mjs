@@ -520,6 +520,10 @@ Done. Finish with:
   openclaw gateway restart
   node ${join(__dirname, "doctor.mjs")}     # expect READY
 
+⚠ The gateway restart above briefly interrupts running turns, including an
+assistant or script that ran this setup. Run it yourself from a terminal when
+no turns are in flight; the new config loads at that restart.
+
 If the plugin was installed BEFORE these config keys existed, the gateway may
 refuse the config against the old manifest — run the doctor's preflight for
 the strip → force-install → re-add plan:
