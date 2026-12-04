@@ -397,7 +397,6 @@ npm i -g @drakon-systems/multi-clawd && multi-clawd update
 
 `update` installs from ClawHub first, offers the gateway
 restart, and finishes with a doctor health check.
-A restart interrupts running turns; decline it in the terminal and restart later if any are running.
 
 > ### ⚠️ Keeping up to date: there are two halves
 >
@@ -477,8 +476,17 @@ dependency (the host provides it), so the install stays lean.
 **From source (contributors, or ahead of a release):**
 
 ```bash
-git clone https://github.com/Drakon-Systems-Ltd/multi-clawd.git
+git clone https://github.com/Drakon-Systems-Ltd/multi-clawd.git &&
 cd multi-clawd && npm ci && npm run build
+```
+
+Only run the install command after the clone, directory change, dependency
+install and build all succeed. If the clone fails because the target directory
+already exists, stop; do not install from that directory. If you switched Node
+for the build, switch back to a Node version supported by the installed
+OpenClaw CLI before running the install command.
+
+```bash
 openclaw plugins install "$(pwd)"
 ```
 
@@ -507,7 +515,21 @@ the result.
 ```powershell
 # Windows (native, PowerShell)
 git clone https://github.com/Drakon-Systems-Ltd/multi-clawd.git
-cd multi-clawd; npm ci; npm run build
+if ($LASTEXITCODE -ne 0) { throw "Clone failed; stop here." }
+Set-Location -LiteralPath multi-clawd -ErrorAction Stop
+npm ci
+if ($LASTEXITCODE -ne 0) { throw "Dependency install failed; stop here." }
+npm run build
+if ($LASTEXITCODE -ne 0) { throw "Build failed; stop here." }
+```
+
+Only run the install command after the clone, directory change, dependency
+install and build all succeed. If the clone fails because the target directory
+already exists, stop; do not install from that directory. If you switched Node
+for the build, switch back to a Node version supported by the installed
+OpenClaw CLI before running the install command.
+
+```powershell
 openclaw plugins install (Get-Location).Path
 ```
 
