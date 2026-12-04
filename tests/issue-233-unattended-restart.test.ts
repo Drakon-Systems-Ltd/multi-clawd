@@ -1,18 +1,19 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, test } from "vitest";
 
 // #233: an unattended `update` must never restart the gateway, and the restart
-// advice `setup` prints must say what a restart costs.
+// advice the setup wizard prints must say what a restart costs.
 //
-// Everything here runs against a throwaway copy of the CLI. `openclaw` and
+// Every command here runs against a throwaway copy of the CLI. `openclaw` and
 // `npm` are inert stubs that only record their argv, `doctor.mjs` and
-// `setup.mjs` are stubs, the child's PATH holds nothing but those stubs, and
-// HOME is a fresh empty directory per command. No real gateway, config,
-// process, credential or session is reachable from a child.
+// `setup.mjs` are inert stubs, the child's PATH holds nothing but those stubs,
+// and HOME is a fresh empty directory per command. No real gateway, config,
+// process, credential or session is reachable from a child. The wizard itself
+// is never run: its advice is checked where it is written, in its source.
 
 const ROOT = join(dirname(new URL(import.meta.url).pathname), "..");
 const PKG = "@drakon-systems/multi-clawd";
@@ -20,9 +21,9 @@ const RESTART_PROMPT = "Restart the gateway to load it?";
 const tempDirs: string[] = [];
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-type Fixture = { cli: string; env: Record<string, string>; log: string; ttyStub: string; config: string };
+type Fixture = { cli: string; env: Record<string, string>; log: string; ttyStub: string };
 
-function fixture(extraEnv: Record<string, string> = {}): Fixture {
+function fixture(): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "mc-233-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -36,21 +37,7 @@ function fixture(extraEnv: Record<string, string> = {}): Fixture {
   copyFileSync(join(ROOT, "dist", "update-core.js"), join(app, "dist", "update-core.js"));
   writeFileSync(join(app, "package.json"), JSON.stringify({ type: "module", version: "2.4.1" }));
   writeFileSync(join(app, "scripts", "doctor.mjs"), "process.exit(0);\n");
-  // Stand-in for the wizard: prints the closing advice the real one prints,
-  // and writes the config only when told to.
-  writeFileSync(join(app, "scripts", "setup.mjs"), [
-    "import { mkdirSync, writeFileSync } from 'node:fs';",
-    "import { dirname } from 'node:path';",
-    "const mode = process.env.STUB_SETUP;",
-    "const dry = process.argv.includes('--dry-run');",
-    "if (mode === 'fail') process.exit(3);",
-    "if (mode === 'write' && !dry) {",
-    "  mkdirSync(dirname(process.env.STUB_CONFIG), { recursive: true });",
-    "  writeFileSync(process.env.STUB_CONFIG, JSON.stringify({ plugins: { stub: Date.now() } }));",
-    "  console.log('Done. Finish with:\\n\\n  openclaw gateway restart\\n');",
-    "}",
-    "",
-  ].join("\n"));
+  writeFileSync(join(app, "scripts", "setup.mjs"), "process.exit(0);\n");
   writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: "2.4.0" }));
   const log = join(dir, "calls.jsonl");
   writeFileSync(log, "");
@@ -65,13 +52,11 @@ function fixture(extraEnv: Record<string, string> = {}): Fixture {
   // through a pipe: the only way to answer a prompt without a real terminal.
   const ttyStub = join(dir, "tty-stub.mjs");
   writeFileSync(ttyStub, "Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });\n");
-  const config = join(home, ".openclaw", "openclaw.json");
   return {
     cli: join(app, "scripts", "cli.mjs"),
-    env: { PATH: bin, HOME: home, CALL_LOG: log, STUB_CONFIG: config, ...extraEnv },
+    env: { PATH: bin, HOME: home, CALL_LOG: log },
     log,
     ttyStub,
-    config,
   };
 }
 
@@ -194,42 +179,31 @@ describe("update on a terminal keeps the explicit choice (#233)", () => {
   }, 30000);
 });
 
-describe("setup's restart advice is qualified (#233)", () => {
-  const QUALIFIER = /About `openclaw gateway restart` above/;
+describe("setup's restart advice says what a restart costs (#233)", () => {
+  // The wizard's closing message, as written in its source: the one template
+  // literal that tells the reader to restart the gateway.
+  const source = readFileSync(join(ROOT, "scripts", "setup.mjs"), "utf8");
+  const start = source.indexOf("Done. Finish with:");
+  const closing = source.slice(start, source.indexOf("`);", start));
+  const ADVICE = "\n  openclaw gateway restart\n";
 
-  test("the wizard still ends by telling the reader to restart the gateway", () => {
-    expect(readFileSync(join(ROOT, "scripts", "setup.mjs"), "utf8")).toMatch(/Done\. Finish with:[\s\S]*\n {2}openclaw gateway restart\n/);
+  test("the wizard's closing message still tells the reader to restart the gateway", () => {
+    expect(start).toBeGreaterThan(-1);
+    expect(closing).toContain(ADVICE);
   });
 
-  test("after setup writes the config, the restart advice says what it interrupts", () => {
-    const fx = fixture({ STUB_SETUP: "write" });
-    const result = runUnattended(fx, ["setup"]);
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(existsSync(fx.config)).toBe(true);
-    const advice = result.stdout.indexOf("openclaw gateway restart");
-    const qualifier = result.stdout.search(QUALIFIER);
-    expect(advice).toBeGreaterThan(-1);
-    expect(qualifier).toBeGreaterThan(advice);
-    expect(result.stdout).toMatch(/interrupts running turns/);
-    expect(result.stdout).toMatch(/no turns are in flight/);
-    expect(restarts(fx)).toEqual([]);
-  }, 30000);
+  test("that is the only place the wizard advises a restart", () => {
+    const count = (text: string) => text.split("openclaw gateway restart").length - 1;
+    expect(count(closing)).toBe(1);
+    expect(count(source)).toBe(1);
+  });
 
-  test("no qualifier when setup wrote nothing", () => {
-    for (const [mode, args] of [["noop", ["setup"]], ["write", ["setup", "--dry-run"]]] as const) {
-      const fx = fixture({ STUB_SETUP: mode });
-      const result = runUnattended(fx, [...args]);
-      expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-      expect(existsSync(fx.config)).toBe(false);
-      expect(result.stdout).not.toMatch(QUALIFIER);
-      expect(restarts(fx)).toEqual([]);
-    }
-  }, 30000);
-
-  test("a failed setup keeps its exit status and prints no restart advice", () => {
-    const fx = fixture({ STUB_SETUP: "fail" });
-    const result = runUnattended(fx, ["setup"]);
-    expect(result.status).toBe(3);
-    expect(result.stdout).not.toMatch(QUALIFIER);
-  }, 30000);
+  test("the same message follows the advice with what a restart interrupts", () => {
+    const warning = closing.search(/gateway restart above briefly interrupts running turns/);
+    expect(warning).toBeGreaterThan(closing.indexOf(ADVICE));
+    const text = closing.slice(warning);
+    expect(text).toMatch(/assistant or script that ran this setup/);
+    expect(text).toMatch(/yourself from a terminal/);
+    expect(text).toMatch(/no turns are in flight/);
+  });
 });

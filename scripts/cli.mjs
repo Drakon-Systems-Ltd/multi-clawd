@@ -222,36 +222,6 @@ function runSibling(script, args) {
   process.exit(r.status ?? 1);
 }
 
-/** The OpenClaw config file's raw text, or undefined when it cannot be read. */
-function openclawConfigText() {
-  try {
-    return readFileSync(openclawConfigPath(), "utf8");
-  } catch {
-    return undefined;
-  }
-}
-
-/**
- * `setup` — the wizard, plus one qualification (#233). When the wizard writes
- * the config it ends by listing `openclaw gateway restart` as a next step,
- * with no word on what a restart costs. Whoever reads that — a person, or an
- * assistant that was asked to run setup — needs to know it interrupts running
- * turns before acting on it. Printed only when the config actually changed,
- * which is exactly when the wizard prints that advice; this never restarts
- * anything itself.
- */
-function setup(args) {
-  const before = openclawConfigText();
-  const r = spawnSync(process.execPath, [join(__dirname, "setup.mjs"), ...args], { stdio: "inherit" });
-  const after = openclawConfigText();
-  if (r.status === 0 && after !== undefined && after !== before) {
-    console.log("  ⚠ About `openclaw gateway restart` above: a restart briefly interrupts running turns,");
-    console.log("    including an assistant or script that ran this setup. Run it yourself from a");
-    console.log("    terminal when no turns are in flight; the new config loads at that restart.\n");
-  }
-  process.exit(r.status ?? 1);
-}
-
 async function askYes(question, dflt = true) {
   if (!process.stdin.isTTY) return dflt;
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -1158,7 +1128,7 @@ async function login() {
 
 switch (cmd) {
   case "setup":
-    setup(rest);
+    runSibling("setup.mjs", rest);
     break;
   case "login":
     await login();
