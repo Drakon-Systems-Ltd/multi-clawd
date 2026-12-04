@@ -19,24 +19,25 @@
 
 ## 1. Preflight
 
-```bash
-openclaw --version    # need >= 2026.8.1
-which claude          # Claude Code CLI must be on PATH
-node --version
-```
+Run `openclaw --version` first. If the command is missing, fails to start,
+or does not print a version, stop and tell your human. If the version is older
+than 2026.8.1, stop and ask your human to upgrade OpenClaw first.
 
-If OpenClaw is older than 2026.8.1, stop and tell your human to upgrade first.
-If `claude` is missing: `npm install -g @anthropic-ai/claude-code`.
+Then check `node --version`, `npm --version`, and `npx --version`. If any
+is missing or fails, stop before installing anything.
 
-**What counts as an acceptable `node --version`:** the Node requirement follows
-the OpenClaw release installed on the host, not the development SDK range
-multi-clawd builds against. Look up the Node requirements published for the
-`openclaw --version` you just printed (its install docs / `package.json`) and
-compare the `node --version` output to them. This guide sets no Node version
-floor of its own. If the installed Node is outside what that OpenClaw release
-declares, stop and tell your human to upgrade Node per the OpenClaw install
-docs; do not work around it or change multi-clawd. See the README section
-"Node on the OpenClaw host" for background.
+**Which Node version is supported?** Look up the requirements for the
+OpenClaw release you just identified in its install docs or published
+`package.json`. The Node on your shell PATH may differ from the Node used by
+the gateway service. Establish which Node the service uses; if you cannot
+establish it, stop and ask your human. Both runtimes must be supported by
+that OpenClaw release. If either is outside the range, stop and ask your
+human to switch to a supported Node version. Do not work around the
+requirement by changing multi-clawd. See the README’s “Node on the OpenClaw host” note.
+
+Only after those checks pass, check that `claude` is on PATH. If it is
+missing, install it with `npm install -g @anthropic-ai/claude-code`. If the
+install fails or `claude` is still not on PATH, stop and tell your human.
 
 ## 2. Install + configure — one wizard does it
 
@@ -44,11 +45,24 @@ Since v1.2 the package ships its own CLI; it replaces every manual step that
 used to live in this guide (plugin install flags, config merging, watchdog
 scheduling, doctor runs):
 
+**Restart safety:** Without an interactive terminal, `update` accepts
+its yes/no prompts, including the gateway restart after a successful install.
+A restart interrupts running turns. If you have no terminal or are running
+on the gateway being updated, do not run `update` yourself: hand the command
+to your human to run in a terminal, or stop. In a terminal, answer **yes** to
+the restart only after your human confirms no turns are running. Otherwise
+answer **no** and leave the restart to your human at a time they choose.
+
+Run these in order, stopping if the update fails:
+
 ```bash
-npx @drakon-systems/multi-clawd update   # installs (or updates) the OpenClaw plugin —
-                                         # right flags, offers the gateway restart, doctor after
-npx @drakon-systems/multi-clawd setup    # guided wizard: accounts, token storage, pool, watchdog
+npx @drakon-systems/multi-clawd update   # install or update the plugin; see restart rule above
+npx @drakon-systems/multi-clawd setup    # guided account, pool and watchdog setup
 ```
+
+The setup wizard prints `openclaw gateway restart` as a final step. Apply
+the same rule: do not restart the gateway you are running on, and leave
+any deferred restart to your human once there are no running turns.
 
 For a raw plugin install, run `openclaw plugins install clawhub:@drakon-systems/multi-clawd`.
 ClawHub is the source OpenClaw trusts; npm installs show a source caution.
@@ -94,15 +108,17 @@ theirs (which accounts, pool or not, where tokens live). The wizard merges
 account that already works** (v1.2.3), and challenges suspicious-looking
 secret refs instead of silently accepting them.
 
-**From source** (contributors, or ahead of a published release):
+**From source** (contributors, or ahead of a published release): check the
+development SDK’s Node prerequisite under “Node for a source install” in
+the README before building. This is separate from the host checks above.
 
 ```bash
 git clone https://github.com/Drakon-Systems-Ltd/multi-clawd.git /tmp/multi-clawd
-cd /tmp/multi-clawd && npm install && npm run build
+cd /tmp/multi-clawd && npm ci && npm run build
 openclaw plugins install "$(pwd)"
 ```
 
-(Plain `npm install`, NOT `--omit=dev` — the build needs `tsc` from
+(Use `npm ci` without `--omit=dev` — the build needs `tsc` from
 devDependencies. Registry installs ship prebuilt `dist/`.)
 
 ## 3. Second-account login — **ASK YOUR HUMAN**
@@ -129,6 +145,9 @@ sits on disk. Sources are mutually exclusive per account. (A vault copy that
 diffs from a file by one trailing newline is fine — resolution trims it.)
 
 ## 4. Verify
+
+If the restart was deferred, report that verification is pending. Do not
+report `doctor` READY for this setup until the gateway has restarted.
 
 ```bash
 npx @drakon-systems/multi-clawd doctor --probe   # health check + one live end-to-end turn

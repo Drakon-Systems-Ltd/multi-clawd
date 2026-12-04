@@ -397,6 +397,7 @@ npm i -g @drakon-systems/multi-clawd && multi-clawd update
 
 `update` installs from ClawHub first, offers the gateway
 restart, and finishes with a doctor health check.
+A restart interrupts running turns; decline it in the terminal and restart later if any are running.
 
 > ### ⚠️ Keeping up to date: there are two halves
 >
@@ -539,7 +540,7 @@ and Node compatibility docs) declares `>=24.16.0 <25 || >=26.1.0`, and those doc
 list Node 22, 23 and 25 as unsupported. That differs from the 2026.8.1 dev SDK
 range used for source installs, and requirements may change between OpenClaw
 releases, so check the docs for your installed version. If OpenClaw refuses to
-start on your Node, upgrade Node per the OpenClaw install docs rather than
+start on your Node, switch to a supported Node version per the OpenClaw install docs rather than
 changing multi-clawd. Platform notes (including macOS and native Windows) are in
 [Platform support](#platform-support); Node versions were not separately
 measured on macOS.
