@@ -409,6 +409,8 @@ export function createDirectOrderController(deps: DirectOrderControllerDeps): {
   const failed = new Map<string, { key: string; at: number }>();
   const warnedMissing = new Set<string>();
   let running = false;
+  /** Members the last tick found holding the order (#221), to log once per change. */
+  let heldBy = "";
 
   return {
     async tick(): Promise<TickReport> {
@@ -419,6 +421,28 @@ export function createDirectOrderController(deps: DirectOrderControllerDeps): {
         const spread = deps.strategy === "spread"
           ? spreadStatsFromHistory(deps.readHistory?.() ?? [], nowMs, spreadWindowMs(deps.spreadWindowMs))
           : undefined;
+        // #221: a member whose organisation has disabled subscription access
+        // holds the direct order exactly as it holds the CLI pool. Moving a
+        // sibling's profile to the front because of it would be the same
+        // automatic rotation by another transport, so the loop writes
+        // nothing — no order, no sticky entry — until the denial is lifted.
+        // The order OpenClaw already has stays as it is.
+        const denied = deps.members
+          .filter((m) => !m.disabled)
+          .filter((m) => classifyAccountHealth(deps.readHealth(m.accountId), deps.healthOptions, nowMs).orgAccessDenied)
+          .map((m) => m.accountId);
+        if (denied.length > 0) {
+          if (heldBy !== denied.join(",")) {
+            heldBy = denied.join(",");
+            deps.logger.warn(
+              `[multi-clawd] direct route: anthropic order left unchanged — ${denied.join(", ")} ` +
+                `${denied.length === 1 ? "is" : "are"} refused by ${denied.length === 1 ? "its" : "their"} organization ` +
+                `(subscription access disabled), and the pool does not rotate around that on its own`,
+            );
+          }
+          return { managedOrder: [], agents: [] };
+        }
+        heldBy = "";
         const verdicts = deps.members.map((m) => {
           const state = deps.readHealth(m.accountId);
           const health = classifyAccountHealth(state, deps.healthOptions, nowMs);

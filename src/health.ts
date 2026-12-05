@@ -19,7 +19,13 @@
  *   headroom (lowest fresh utilization) serves, so a pool that is near its
  *   limit everywhere runs out of the fullest account last, not first (#93).
  */
-import { modelWindowApplies, modelWindowKey, type AccountHealthState } from "./shim-core.js";
+import {
+  isOrgAccessDenial,
+  orgDenialSeenAt,
+  modelWindowApplies,
+  modelWindowKey,
+  type AccountHealthState,
+} from "./shim-core.js";
 import { spreadBefore } from "./spread.js";
 
 export type HealthVerdict =
@@ -59,6 +65,14 @@ export interface AccountHealth {
    * to the owner (#14). The caller surfaces this as an operator alert.
    */
   overageAdvisory?: string;
+  /**
+   * Set when the account's organisation has disabled Claude subscription
+   * access for Claude Code (#221). Always with `credential_failed`, and it
+   * never softens with age. A pool that has such a member launches nothing:
+   * choosing a sibling would work around a restriction the organisation may
+   * have set on purpose (see `orgAccessDeniedMembers`).
+   */
+  orgAccessDenied?: true;
 }
 
 export interface HealthOptions {
@@ -349,6 +363,42 @@ export function credentialFailureFor(
   const age = Math.max(0, nowMs - credential.seenAt);
   const ageText = age < 90 * 60000 ? `${Math.round(age / 60000)}m` : `${Math.round(age / 3600000)}h`;
   const detail = credential.reason ? `: ${credential.reason}` : "";
+  // #221: an organisation denial is decided before the age is looked at. It
+  // has no hard-exclusion window and no "unverified" stage: nothing the pool
+  // can observe on its own says the organisation changed its mind, and the
+  // re-test that `credential_unverified` invites is exactly the automatic
+  // launch this cause must not get. No `resumeAt`: there is no time at which
+  // it ends.
+  if (isOrgAccessDenial(credential)) {
+    const deniedAt = orgDenialSeenAt(credential) ?? credential.seenAt;
+    if (deniedAt === credential.seenAt) {
+      return {
+        verdict: "credential_failed",
+        observedAt: deniedAt,
+        orgAccessDenied: true,
+        reason:
+          `the Claude CLI reported ${ageText} ago that this account's organization has disabled ` +
+          `Claude subscription access for Claude Code${detail} — ${ORG_ACCESS_DENIED_REMEDY}`,
+      };
+    }
+    // The login has failed again since, for another reason. The denial still
+    // stands (a failure is not a success), but `reason` and `seenAt` now
+    // describe the later failure, so the two are told apart: the denial with
+    // its own time, then what happened after and what that may need.
+    const deniedAge = Math.max(0, nowMs - deniedAt);
+    const deniedAgeText =
+      deniedAge < 90 * 60000 ? `${Math.round(deniedAge / 60000)}m` : `${Math.round(deniedAge / 3600000)}h`;
+    return {
+      verdict: "credential_failed",
+      observedAt: deniedAt,
+      orgAccessDenied: true,
+      reason:
+        `the Claude CLI reported ${deniedAgeText} ago that this account's organization has disabled ` +
+        `Claude subscription access for Claude Code — ${ORG_ACCESS_DENIED_REMEDY}. ` +
+        `Its login was also rejected ${ageText} ago${detail}, so it may need \`multi-clawd login\` ` +
+        `before the probe can succeed`,
+    };
+  }
   if (age <= CREDENTIAL_FAILED_TTL_MS) {
     return {
       verdict: "credential_failed",
@@ -365,6 +415,28 @@ export function credentialFailureFor(
       `login rejected by the Claude CLI ${ageText} ago${detail} and not proven since — ` +
       `re-authenticate, or prove it with \`multi-clawd doctor --probe\``,
   };
+}
+
+/**
+ * What to do about an organisation denial (#221). Never "log in again", and
+ * never a promise that the pool will carry on by itself.
+ */
+export const ORG_ACCESS_DENIED_REMEDY =
+  "ask the organization's admin to enable access, then prove it with `multi-clawd doctor --probe`; " +
+  "logging in again does not lift this";
+
+/**
+ * The members whose organisation has disabled subscription access (#221), in
+ * pool order. Non-empty means the pool is HELD: the launch path raises an
+ * alert and throws instead of selecting, and the direct-route loop leaves the
+ * profile order alone. Kept apart from `choosePoolAccount` on purpose — that
+ * function answers "who is healthiest", and the hold is the decision not to
+ * ask.
+ */
+export function orgAccessDeniedMembers<T extends { health: Pick<AccountHealth, "orgAccessDenied"> }>(
+  members: readonly T[],
+): T[] {
+  return members.filter((m) => m.health.orgAccessDenied === true);
 }
 
 /**

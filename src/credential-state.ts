@@ -15,6 +15,7 @@ import { multiClawdStateDir } from "./openclaw-paths.js";
 import { persistHealthState, readHealthStateFile } from "./health-journal.js";
 import {
   clearCredentialFailure,
+  isOrgAccessDenial,
 } from "./shim-core.js";
 
 /** Per-account health state written by the shim, read by the steering hook. */
@@ -36,10 +37,22 @@ export function usageStateFile(accountId: string): string {
  * Clear a recorded credential failure for one account. Returns true only when
  * a failure was actually present and has been cleared, so callers can stay
  * silent on the common no-op. A pending failure is included in that check.
+ *
+ * An organisation denial (#221) is NOT cleared here. This is the `login`
+ * path, and a completed sign-in says nothing about whether the organisation
+ * allows subscription access; clearing on it would put the account back into
+ * selection and release the pool on no evidence. Only a successful turn on
+ * the account lifts it (`multi-clawd doctor --probe`).
  */
+/** Whether the account carries an organisation denial (#221), for `login`'s closing note. */
+export function accountHasOrgAccessDenial(accountId: string, file = healthStateFile(accountId)): boolean {
+  return isOrgAccessDenial(readHealthStateFile(file)?.credential);
+}
+
 export function clearAccountCredentialFailure(accountId: string, file = healthStateFile(accountId)): boolean {
   const state = readHealthStateFile(file);
   if (state?.credential?.status !== "failed") return false;
+  if (isOrgAccessDenial(state.credential)) return false;
   persistHealthState(file, clearCredentialFailure(state, Date.now()));
   return readHealthStateFile(file)?.credential?.status === "ok";
 }

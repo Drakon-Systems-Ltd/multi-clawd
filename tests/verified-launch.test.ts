@@ -35,7 +35,7 @@ const { resolveClaudeExecutable, findOnPath } = await import("../src/claude-comm
 const { createShimExecute, assertWrappableInvocation, composePromptForStdin } = await import(
   "../src/shim-transport.js"
 );
-const { RETRY_ROSTER_ENV } = await import("../src/retry-plan.js");
+const { POOL_STATE_FILES_ENV, RETRY_ROSTER_ENV } = await import("../src/retry-plan.js");
 const { SESSION_DIRS_ENV } = await import("../src/session-handover.js");
 const { recordModelLimit } = await import("../src/shim-core.js");
 
@@ -339,6 +339,9 @@ describe("prepareExecution on a verified backend", () => {
     expect(side.env.CLAUDE_CONFIG_DIR).toBe("/tmp/claw2-login");
     expect(side.env[RETRY_ROSTER_ENV]).toBeUndefined();
     expect(side.env[SESSION_DIRS_ENV]).toBeUndefined();
+    // #221: the members' state-file list is the shim's too; a bare claude
+    // (and its tools) must not be told where the siblings keep their state.
+    expect(side.env[POOL_STATE_FILES_ENV]).toBeUndefined();
 
     const agent = await pool!.prepareExecution!({
       workspaceDir: "/tmp", provider: "clawd", modelId: "claude-fable-5", executionMode: "agent",
@@ -346,6 +349,7 @@ describe("prepareExecution on a verified backend", () => {
     expect(typeof agent.execute).toBe("function");
     expect(agent.env.CLAUDE_CONFIG_DIR).toBe("/tmp/claw2-login");
     expect(agent.env[RETRY_ROSTER_ENV]).toBeDefined();
+    expect(JSON.parse(agent.env[POOL_STATE_FILES_ENV]!)).toHaveLength(2);
   });
 });
 

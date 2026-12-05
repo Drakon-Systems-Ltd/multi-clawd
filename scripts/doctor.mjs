@@ -494,14 +494,34 @@ for (const account of accounts) {
   // its age changes the wording, never the verdict.
   const recorded = readJson(join(STATE_DIR, `${account.id}.json`))?.credential;
   if (recorded?.status === "failed") {
-    const ageMin = Math.max(0, Math.round((Date.now() - recorded.seenAt) / 60000));
-    const age = ageMin < 90 ? `${ageMin}m` : `${Math.round(ageMin / 60)}h`;
+    const ageOf = (at) => {
+      const min = Math.max(0, Math.round((Date.now() - at) / 60000));
+      return min < 90 ? `${min}m` : `${Math.round(min / 60)}h`;
+    };
+    const age = ageOf(recorded.seenAt);
+    // #221: an organisation denial. The stored cause decides; the wording is
+    // accepted too, as in src/shim-core.ts `isOrgAccessDenial` (the pattern is
+    // ORG_ACCESS_DISABLED_RE, kept here as a literal so doctor does not
+    // depend on a newer dist export). Signing in again cannot fix it, and
+    // while it stands the pool launches nothing.
+    const accessDisabled =
+      recorded.cause === "org_access_disabled" ||
+      (typeof recorded.reason === "string" &&
+        /organi[sz]ation has disabled .{0,40}subscription access/i.test(recorded.reason));
     bad(
       `${account.id}: the Claude CLI rejected this login ${age} ago${
         recorded.reason ? ` (${recorded.reason})` : ""
       } and no successful turn has been seen since — ` +
-        `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
-        `\`multi-clawd doctor --probe\``,
+        (accessDisabled
+          ? (typeof recorded.causeSeenAt === "number" && recorded.causeSeenAt !== recorded.seenAt
+              ? `before that, ${ageOf(recorded.causeSeenAt)} ago, the CLI reported that `
+              : "") +
+            "its organization has disabled Claude subscription access for Claude Code; a pool it is an enabled " +
+            "member of is stopped and does not route to another account on its own. Ask the organization's " +
+            "admin to enable access, then prove it with `multi-clawd doctor --probe` (logging in again does not " +
+            `lift this; where agents.defaults.modelPolicy.allow is set, the probe needs \`${account.id}/*\` in it)`
+          : `fix with \`multi-clawd login ${account.id}\`, or prove an out-of-band fix with ` +
+            `\`multi-clawd doctor --probe\``),
     );
   } else if (account.oauthTokenRef) {
     warn(`${account.id}: oauthTokenRef — validated by the gateway's async probe, not doctor`);
@@ -656,9 +676,13 @@ else {
     const rawVerdicts = members.map((id) => {
       const state = readJson(join(STATE_DIR, `${id}.json`));
       const health = classifyAccountHealth(state, healthOptions, now);
-      return { id, verdict: health.verdict, utilization: health.utilization,
+      return { id, verdict: health.verdict, utilization: health.utilization, orgAccessDenied: health.orgAccessDenied === true,
         sevenDayResetsAt: pool.strategy === "reset-aware" ? sevenDayReset(state, healthOptions, now) : undefined };
     });
+    // #221: the launch path refuses before it selects while a member's
+    // organisation has disabled subscription access. Report that, not the
+    // account a selection would have landed on.
+    const deniedMembers = rawVerdicts.filter((v) => v.orgAccessDenied).map((v) => v.id);
     const verdicts = pool.strategy === "spread"
       ? withSpreadStats(rawVerdicts, spreadStatsFromHistory(readHistory(join(STATE_DIR, HISTORY_FILE)), now, spreadWindowMs(pool.spreadWindowMs)))
       : rawVerdicts;
@@ -674,7 +698,13 @@ else {
       identity?.status === "resolved" ? ` (${describeIdentity(identity, { raw: RAW })})` : "";
     const verdict = verdicts.find((v) => v.id === decision.account)?.verdict ?? "no_data";
     const home = members[0];
-    if (pool.strategy === "spread") {
+    if (deniedMembers.length > 0) {
+      bad(
+        `pool is STOPPED — ${deniedMembers.join(", ")} ${deniedMembers.length === 1 ? "is" : "are"} refused by ` +
+          `${deniedMembers.length === 1 ? "its" : "their"} organization (subscription access for Claude Code disabled); ` +
+          `no pooled turn is launched and no other account is chosen until that is resolved`,
+      );
+    } else if (pool.strategy === "spread") {
       // No home under spread: a launch off the first member is a placement,
       // not a rotation, so it is never reported as one.
       const picked = verdicts.find((v) => v.id === decision.account);
@@ -995,9 +1025,19 @@ if (accounts.some((a) => a && a.direct !== undefined && a.direct !== false)) {
         bad(`${m.accountId}: direct token file ${path} unusable — ${String(err?.message ?? err).slice(0, 160)}`);
       }
     }
+    // #221: the snapshot with its pending deltas, as the gateway reads it, so
+    // a denial published as a delta is not missed (see `direct` in cli.mjs).
+    let journal;
+    try {
+      journal = await importDist("health-journal.js", ["readHealthStateFile"], "cli");
+    } catch {
+      /* older dist: the snapshot is all there is to read */
+    }
     const readHealth = (id) => {
+      const file = join(STATE_DIR, `${id}.json`);
       try {
-        return shim.parseStoredState(readFileSync(join(STATE_DIR, `${id}.json`), "utf8"));
+        if (journal) return journal.readHealthStateFile(file);
+        return shim.parseStoredState(readFileSync(file, "utf8"));
       } catch {
         return undefined;
       }
@@ -1040,6 +1080,13 @@ if (accounts.some((a) => a && a.direct !== undefined && a.direct !== false)) {
       }
       if (directRoute.manageOrder === false) {
         note(`agent ${agentId}: order management is off (directRoute.manageOrder: false)`);
+      } else if (status.heldBy?.length) {
+        // #221: the order is deliberately not moved; do not promise a change.
+        bad(
+          `agent ${agentId}: anthropic order is held — ${status.heldBy.join(", ")} ${status.heldBy.length === 1 ? "is" : "are"} ` +
+            `refused by ${status.heldBy.length === 1 ? "its" : "their"} organization (subscription access disabled); ` +
+            `nothing is reordered until that is resolved`,
+        );
       } else if (status.pendingOrder) {
         warn(
           `agent ${agentId}: anthropic order is not in pool-health order yet — the gateway applies ${status.pendingOrder.join(" → ")} within a minute once this version is loaded (or run \`multi-clawd direct sync\`)`,
