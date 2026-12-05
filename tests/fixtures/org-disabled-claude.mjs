@@ -8,6 +8,9 @@ import { join } from "node:path";
 // Controls (all optional):
 //   MC221_REFUSE_FOR_ACCOUNT  comma list of MULTI_CLAWD_ACCOUNT_ID values that
 //                             are refused; every other account serves the turn.
+//   MC221_LIMIT_FOR_ACCOUNT   comma list of account ids whose turn meets a spent
+//                             model window (the #19 limit shape) instead of
+//                             being served or refused for the organisation.
 //   MC221_TEXT                the refusal wording (default: the org-disabled
 //                             message of the public 2.1.333 build).
 //   MC221_KIND                the typed `error` kind on the notice (default
@@ -34,6 +37,8 @@ const account = process.env.MULTI_CLAWD_ACCOUNT_ID ?? "";
 const text = process.env.MC221_TEXT ?? DEFAULT_TEXT;
 const kind = process.env.MC221_KIND ?? "oauth_org_not_allowed";
 const refused = (process.env.MC221_REFUSE_FOR_ACCOUNT ?? "").split(",").filter(Boolean).includes(account);
+
+const limited = (process.env.MC221_LIMIT_FOR_ACCOUNT ?? "").split(",").filter(Boolean).includes(account);
 
 function emit(record) {
   process.stdout.write(JSON.stringify(record) + "\n");
@@ -62,6 +67,17 @@ process.stdin.on("data", (chunk) => {
 });
 process.stdin.on("end", async () => {
   emit({ type: "system", subtype: "init", session_id: "s1" });
+
+  if (limited) {
+    emit({
+      type: "result",
+      subtype: "error_during_execution",
+      is_error: true,
+      result: "You've reached your Fable 5 limit. /model to switch models.",
+      session_id: "s1",
+    });
+    process.exit(1);
+  }
 
   if (refused) {
     emit({

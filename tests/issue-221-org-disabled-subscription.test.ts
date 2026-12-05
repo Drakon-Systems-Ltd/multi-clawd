@@ -753,3 +753,64 @@ describe("the shim, on an organisation-disabled account (#221)", () => {
     expect(state?.billing).toBeUndefined();
   });
 });
+
+// ── #225: the in-turn hop is refused while the pool is held ─────────────────
+//
+// The turn is launched on a healthy account (claw2) whose retry roster leaves
+// out the denied member (claw1) and names one other sibling (claw3). claw2
+// meets a spent window, which is the one path that reaches `attemptRetry`
+// (src/shim.ts), so the hold at its top is what decides whether the turn hops
+// to claw3. The pool state files list all three. The test above that drives an
+// auth refusal never reaches `attemptRetry`, so it cannot show this.
+
+function hopBox() {
+  const dir = mkdtempSync(join(tmpdir(), "mc-225-"));
+  const dirs = { claw1: join(dir, "claw1-login"), claw2: join(dir, "claw2-login"), claw3: join(dir, "claw3-login") };
+  const states = { claw1: join(dir, "claw1.json"), claw2: join(dir, "claw2.json"), claw3: join(dir, "claw3.json") };
+  for (const d of Object.values(dirs)) mkdirSync(d, { recursive: true });
+  const env: NodeJS.ProcessEnv = {
+    ...cleanShimEnv(),
+    MULTI_CLAWD_CLAUDE_BIN: JSON.stringify([process.execPath, CLI]),
+    MULTI_CLAWD_ACCOUNT_ID: "claw2",
+    MULTI_CLAWD_STATE_FILE: states.claw2,
+    CLAUDE_CONFIG_DIR: dirs.claw2,
+    [RETRY_ROSTER_ENV]: JSON.stringify([{ id: "claw3", stateFile: states.claw3, env: { CLAUDE_CONFIG_DIR: dirs.claw3 } }]),
+    [POOL_STATE_FILES_ENV]: JSON.stringify([states.claw1, states.claw2, states.claw3]),
+    MC221_LIMIT_FOR_ACCOUNT: "claw2",
+  };
+  return { dir, dirs, states, env };
+}
+
+describe("the shim's in-turn hold on a spent window (#225)", () => {
+  test("positive control: with no denial in the pool, the same turn hops to the sibling", () => {
+    const h = hopBox();
+    const res = runShim(h.env);
+    expect(res.status).toBe(0);
+    expect(res.stderr).toContain("retrying this turn on claw3");
+    expect(records(res.stdout).find((r) => r.type === "result")?.served_by).toBe("claw3");
+    expect(readHistory(join(h.dir, "history.jsonl")).some((e) => e.kind === "retry")).toBe(true);
+  });
+
+  test("with a member's organisation denial on record, the hop is refused and the limit passes through", () => {
+    const h = hopBox();
+    writeFileSync(
+      h.states.claw1,
+      JSON.stringify(recordCredentialFailure({ accountId: "claw1", windows: {} }, ORG_DISABLED_TEXT, Date.now() - 60_000, "org_access_disabled")),
+    );
+    const res = runShim(h.env);
+
+    expect(res.stderr).toContain("the pool is stopped");
+    expect(res.stderr).toContain("claw1");
+    expect(res.stderr).not.toContain("retrying this turn");
+    // The host sees the refusal the launched account met, and its exit code.
+    expect(res.status).toBe(1);
+    expect(res.stdout).toContain("reached your Fable 5 limit");
+    expect(records(res.stdout).some((r) => r.served_by !== undefined)).toBe(false);
+    // Nothing was launched on the sibling and no hop or rotation was recorded.
+    expect(existsSync(h.states.claw3)).toBe(false);
+    expect(existsSync(join(h.dirs.claw3, "projects"))).toBe(false);
+    expect(readHistory(join(h.dir, "history.jsonl")).filter((e) => e.kind === "retry" || e.kind === "rotation")).toEqual([]);
+    // The denial itself is untouched.
+    expect(readState(h.states.claw1).credential).toMatchObject({ status: "failed", cause: "org_access_disabled" });
+  });
+});
