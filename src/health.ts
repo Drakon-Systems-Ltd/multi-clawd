@@ -949,3 +949,20 @@ export function strictDrainWait(
   }
   return { account: best?.id, until: best?.sevenDayResetsAt };
 }
+
+/**
+ * Per-account threshold override: an account may carry its own
+ * utilizationThreshold / weeklyUtilizationThreshold (e.g. a shared desktop
+ * account that must drain earlier); everything else uses the pool value.
+ */
+export function accountHealthOptions(
+  base: HealthOptions,
+  account: { utilizationThreshold?: number; weeklyUtilizationThreshold?: number } | undefined,
+): HealthOptions {
+  if (!account || (account.utilizationThreshold === undefined && account.weeklyUtilizationThreshold === undefined)) return base;
+  return {
+    ...base,
+    ...(account.utilizationThreshold !== undefined ? { utilizationThreshold: account.utilizationThreshold } : {}),
+    ...(account.weeklyUtilizationThreshold !== undefined ? { weeklyUtilizationThreshold: account.weeklyUtilizationThreshold } : {}),
+  };
+}

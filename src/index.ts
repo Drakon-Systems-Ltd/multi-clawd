@@ -65,6 +65,7 @@ import {
   lastAuthSuccessAt,
   overdueProbeAccount,
   strictDrainWait,
+  accountHealthOptions,
   pickPoolAccountForLaunch,
   poolStrategy,
   sevenDayReset,
@@ -181,6 +182,10 @@ export interface AccountConfig {
   label?: string;
   /** Exclude from pool, retries, affinity and direct order until re-enabled. */
   disabled?: boolean;
+  /** Per-account override of the pool's 5h/general drain threshold (fraction). */
+  utilizationThreshold?: number;
+  /** Per-account override of the pool's weekly drain threshold (fraction). */
+  weeklyUtilizationThreshold?: number;
   /**
    * Use the machine's native Claude login (default config dir + OS keychain).
    * No configDir/token: on macOS the keychain is only consulted when
@@ -1705,7 +1710,7 @@ export function registerPoolBackend(
     const states = members.map((a) => ({ id: a.id, state: readHealthState(a.id) }));
     const verdicts = states.map(({ id, state }) => ({
       id,
-      health: classifyAccountHealth(state, options, now, requestedModel),
+      health: classifyAccountHealth(state, accountHealthOptions(options, members.find((m) => m.id === id)), now, requestedModel),
     }));
     // Every member's login is known-broken (#8): a dead native account used to
     // win all four clawd/* fallback rungs of a run because quota still said
