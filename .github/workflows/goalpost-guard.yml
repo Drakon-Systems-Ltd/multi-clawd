@@ -1,0 +1,66 @@
+# ADVISORY ONLY. This workflow is PR-owned (it triggers on pull_request, so GitHub
+# runs the job definition from the PR side). It is not a trust anchor: loading the
+# guard script from the base commit protects the script, not this job. The check
+# catches accidental weakening of tests and CI; it is not a control against a writer who edits
+# this file. The PR that first adds it is not scanned. Report-only, not a required check.
+name: goalpost-guard
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, edited, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  goalpost-guard:
+    name: goalpost-guard
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Inspect PR using the base branch's guard
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          path=.github/goalpost-guard/goalpost_guard.py
+          trusted_guard="$RUNNER_TEMP/goalpost_guard.py"
+          entry=$(git ls-tree "$BASE_SHA" -- "$path")
+          if [[ -z "$entry" ]]; then
+            echo "::notice::NOT INSPECTED. The base commit has no vendored goalpost guard, so this PR was not scanned. A green check here means not inspected, nothing more."
+            exit 0
+          fi
+          git show "$BASE_SHA:$path" > "$trusted_guard"
+          python3 -I "$trusted_guard" "$BASE_SHA" "$HEAD_SHA" --report-only
+
+  # Runs the guard's own unit tests from the PR head, so each head has a retained log.
+  # This job executes PR-side code with the same read-only token and no other credentials.
+  # It is advisory and not a trust anchor: a PR can change the tests and this job.
+  goalpost-guard-tests:
+    name: goalpost-guard-tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: ${{ github.event.pull_request.head.repo.full_name }}
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Run the guard's unit tests at the PR head
+        shell: bash
+        run: |
+          set -euo pipefail
+          tests=.github/goalpost-guard/test_goalpost_guard.py
+          echo "Testing commit $(git rev-parse HEAD)"
+          if [[ ! -f "$tests" ]]; then
+            echo "::notice::NOT RUN. This PR head has no goalpost-guard tests, so none were run. A green check here means not run, nothing more."
+            exit 0
+          fi
+          python3 -I "$tests" -v
