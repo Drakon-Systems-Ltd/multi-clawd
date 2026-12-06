@@ -1287,6 +1287,14 @@ export default definePluginEntry({
     // is nothing to contribute in those modes: return before touching runtime.
     if (isRuntimelessRegistration(api)) return;
 
+    // A change to accounts / pool must rebuild the pool backend: the backend
+    // closes over the member list of the register() pass that created it, so
+    // a hot reload that only re-runs register() leaves the old list live
+    // (claw10 kept getting runs after it was removed). Restart on this prefix.
+    (api as { registerReload?: (r: { restartPrefixes: string[] }) => void }).registerReload?.({
+      restartPrefixes: ["plugins.entries.multi-clawd.config"],
+    });
+
     // Resolve this plugin's config defensively across OpenClaw versions.
     //
     // `api.pluginConfig` has been observed arriving empty on some registration
