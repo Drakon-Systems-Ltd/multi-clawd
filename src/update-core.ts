@@ -26,90 +26,27 @@ export function decideUpdateAction(opts: {
   return compareVersions(opts.installed, opts.latest) < 0 ? "update" : "up-to-date";
 }
 
-export function pluginInstallAttempts(pkg: string, version: string): string[][] {
-  return [
-    ["plugins", "install", `clawhub:${pkg}@${version}`, "--force"],
-    ["plugins", "install", `npm:${pkg}@${version}`, "--pin", "--force"],
-  ];
+/**
+ * The single ClawHub install `update` runs. There is no automatic npm
+ * fallback (#216, #240): a ClawHub failure stops the update.
+ */
+export function clawhubInstallArgs(pkg: string, version: string): string[] {
+  return ["plugins", "install", `clawhub:${pkg}@${version}`, "--force"];
+}
+
+/**
+ * The manual npm-source retry `update` prints after a ClawHub failure. An
+ * operator runs it by hand, only after confirming ClawHub cannot serve that
+ * exact version; `update` never runs it.
+ */
+export function manualNpmInstallCommand(pkg: string, version: string): string {
+  return `openclaw plugins install npm:${pkg}@${version} --pin --force`;
 }
 
 /** Never pass an unknown or ambiguous version to either install source. */
 export function exactTargetVersion(version: string | undefined): string | undefined {
   return version && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$/.test(version)
     ? version : undefined;
-}
-
-/**
- * Archive-verification and other terminal diagnostics. Any match anywhere in
- * the captured output stops the update, whatever else the output says.
- *
- * The archive-verification families are the messages the supported OpenClaw
- * installer (2026.8.1, `installPluginFromClawHub`) prints for its
- * `archive_integrity_mismatch` / `missing_archive_integrity` failures; the CLI
- * prints the message, not the code, so the code alone is not enough:
- *  - "ClawHub archive fallback verification failed|rejected|exceeded …"
- *  - "ClawHub archive contents do not match files[] metadata for …"
- *  - "ClawHub archive integrity mismatch for …"
- *  - "ClawHub ClawPack integrity mismatch …", "ClawHub ClawPack npm integrity
- *    mismatch …", "ClawHub ClawPack npm shasum mismatch …"
- *  - "ClawHub version metadata for … has an invalid sha256hash|files[…] …",
- *    "invalid expected ClawHub archive integrity: …"
- */
-const TERMINAL_DIAGNOSTIC = new RegExp([
-  // Denial, policy and interruption.
-  String.raw`moderation|trust|policy|signature|security|malicious|quarantin|revoked|blocked|cancel(?:led|ed)?|abort`,
-  // Archive verification (families above) and generic digest failures.
-  String.raw`integrity|archive (?:fallback )?verification|archive contents do not match|files\[[^\]]*\]|clawpack|sha256|shasum|version metadata for`,
-  String.raw`\b(?:checksum|digest|hash)[ _-]+mismatch\b`,
-  // Structured codes, in case a future CLI prints them.
-  String.raw`clawhub_(?:download_blocked|security_unavailable)|archive_integrity_mismatch|missing_archive_integrity`,
-  // Transport failures do not show that ClawHub lacks the version (Rule E).
-  String.raw`\bE(?:CONNREFUSED|CONNRESET|TIMEDOUT|PIPE|HOSTUNREACH|NETUNREACH|AI_AGAIN|NOTFOUND)\b|fetch failed|socket hang up`,
-].join("|"), "i");
-
-/** Every line separator a terminal or JavaScript treats as a break. */
-const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
-
-/**
- * Only an unambiguous ClawHub unavailability diagnostic for the requested
- * version permits the one automatic retry on npm. Everything else stops.
- *
- * Rule A: the captured failure text (every stream the installer wrote: stdout,
- * stderr and any spawn error, joined) must be exactly one non-empty line. Any
- * second line (another error, a warning, a progress note) makes the cause
- * ambiguous, and the update stops for a human to read it.
- * Rule B: the terminal list above scans the whole output and always wins.
- * Rule C: that single line must establish that ClawHub cannot serve the
- * requested exact version. Accepted shapes are the supported OpenClaw
- * installer's own messages (`mapClawHubRequestError`, ClawHub client errors),
- * each with an optional `Error:` prefix:
- *  - "Package not found on ClawHub." (HTTP 404 for the package);
- *  - "Version not found on ClawHub: <pkg>@<version>." naming exactly the
- *    requested package and version (HTTP 404 for the version);
- *  - "ClawHub <path> failed (5xx)" (ClawHub HTTP server error) exactly, with
- *    nothing after the status. A body (": unsupported engine node 18",
- *    ": permission denied", ...) could name a non-availability cause, so any
- *    text after the status is terminal.
- * Rule D: bare codes (package_not_found), DNS and connection failures, a bare
- * "fetch failed", another package or version, and unsupported-spec,
- * platform or engine errors are not automatic; they stop and leave the manual
- * `npm:` retry to an operator who has confirmed the cause.
- */
-export function classifyClawhubFailure(result: {
-  status: number | null;
-  signal?: string | null;
-  error?: unknown;
-}, output: string, target: { pkg: string; version: string }): "fallback" | "stop" {
-  if (result.status === 0 || result.signal || result.status === null || result.error != null || result.status >= 128) return "stop";
-  if (!exactTargetVersion(target.version) || !target.pkg) return "stop";
-  if (TERMINAL_DIAGNOSTIC.test(output)) return "stop";
-  const lines = output.split(LINE_BREAK).map((line) => line.trim()).filter(Boolean);
-  if (lines.length !== 1) return "stop";
-  const line = lines[0].replace(/^Error:\s*/, "");
-  if (line === "Package not found on ClawHub.") return "fallback";
-  if (line === `Version not found on ClawHub: ${target.pkg}@${target.version}.`) return "fallback";
-  if (/^ClawHub \/\S* failed \(5\d\d\)$/.test(line)) return "fallback";
-  return "stop";
 }
 
 export type InstallRecord = {
@@ -271,7 +208,7 @@ export function registryCacheIsFresh(
  * Whether the INSTALLED PLUGIN is behind what npm publishes, and what to say.
  *
  * This exists because of a trap found on 1 Aug 2026: our installer pins the
- * plugin to a version (now via clawhub:pkg@version, with npm --pin as fallback), and OpenClaw then
+ * plugin to a version (now via clawhub:pkg@version; npm --pin only on a manual retry), and OpenClaw then
  * resolves registry metadata FOR THE PINNED SPEC. `openclaw plugins update
  * --all` therefore compares 1.6.0 against 1.6.0, reports "multi-clawd is up to
  * date (1.6.0)" and returns — while 1.7.1 sat on npm. OpenClaw has an honest

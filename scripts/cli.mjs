@@ -12,9 +12,9 @@
  * commands are just `multi-clawd setup` / `multi-clawd update` / …)
  *
  * `update` wraps the whole upgrade dance — registry version check, the
- * ClawHub install with npm fallback, gateway restart, doctor.
+ * ClawHub install (no automatic npm fallback), gateway restart, doctor.
  */
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync, existsSync as existsSyncEarly } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -602,32 +602,6 @@ async function chain(args = []) {
   }
 }
 
-/**
- * Run a child with stdin on the terminal while echoing stdout and stderr live
- * and capturing both. Resolves with spawnSync-shaped fields.
- */
-function runTeed(command, argv) {
-  return new Promise((resolvePromise) => {
-    let stdout = "";
-    let stderr = "";
-    let error;
-    let child;
-    try {
-      child = spawn(command, argv, { stdio: ["inherit", "pipe", "pipe"] });
-    } catch (err) {
-      resolvePromise({ status: null, signal: null, error: err, stdout, stderr });
-      return;
-    }
-    child.stdout.setEncoding("utf8");
-    child.stderr.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => { stdout += chunk; process.stdout.write(chunk); });
-    child.stderr.on("data", (chunk) => { stderr += chunk; process.stderr.write(chunk); });
-    // A spawn error always stops; resolve even if "close" never follows.
-    child.on("error", (err) => { error = err; resolvePromise({ status: null, signal: null, error, stdout, stderr }); });
-    child.on("close", (status, signal) => resolvePromise({ status, signal, error, stdout, stderr }));
-  });
-}
-
 async function update() {
   let uc;
   try {
@@ -662,27 +636,20 @@ async function update() {
     process.exit(1);
   }
   if (!(await askYes(`  ${migrating ? "Reinstall from ClawHub" : action === "install" ? "Install" : "Update"} now?`))) return;
-  let installedOk = false;
-  for (const [index, argv] of uc.pluginInstallAttempts(PKG, targetVersion).entries()) {
-    if (index === 1) console.log("\n  ClawHub install failed; falling back to npm. OpenClaw may show a source caution for npm installs.");
-    console.log(`\n  ${DIM}openclaw ${argv.join(" ")}${RESET}`);
-    // stdin stays on the terminal so OpenClaw's install confirmation prompts
-    // still work; stdout and stderr are echoed live AND captured, so the
-    // fallback decision reads the whole failure, not just one stream (#240 F3).
-    const result = await runTeed("openclaw", argv);
-    if (result.status === 0 && !result.signal && !result.error) {
-      installedOk = true;
-      break;
-    }
-    const failureText = [result.stdout, result.stderr, result.error?.message ?? ""].join("\n");
-    if (index === 0 && uc.classifyClawhubFailure({ status: result.status, signal: result.signal, error: result.error }, failureText, { pkg: PKG, version: targetVersion }) === "stop") {
-      console.error("\n  ❌ ClawHub install failed without a single, unambiguous report that ClawHub cannot serve this version; npm was not tried. Review the failure above before retrying.");
-      process.exit(1);
-    }
-  }
-  if (!installedOk) {
-    console.error("\n  ❌ install failed — see output above.");
-    process.exit(1);
+  const argv = uc.clawhubInstallArgs(PKG, targetVersion);
+  console.log(`\n  ${DIM}openclaw ${argv.join(" ")}${RESET}`);
+  // One ClawHub attempt with stdin, stdout and stderr all on the terminal, so
+  // OpenClaw's interactive install prompts (capability consent, policy-warning
+  // acknowledgement) keep their TTY. There is no automatic npm fallback (#216,
+  // #240): any failure stops here, before npm and before any gateway restart.
+  const result = spawnSync("openclaw", argv, { stdio: "inherit" });
+  if (result.status !== 0 || result.signal || result.error) {
+    if (result.error) console.error(`\n  ${result.error.message}`);
+    console.error("\n  ❌ ClawHub install failed — see output above. npm was not tried and the gateway was not restarted.");
+    console.error("  Read the failure first. Only once you have confirmed that ClawHub cannot serve this exact version, retry by hand from npm:");
+    console.error(`    ${uc.manualNpmInstallCommand(PKG, targetVersion)}`);
+    console.error("  Never switch to npm after an archive-verification, integrity, security, policy or trust failure, or after an interruption.");
+    process.exit(result.status && result.status > 0 ? result.status : 1);
   }
   if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
     const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
