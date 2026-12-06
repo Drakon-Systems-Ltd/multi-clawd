@@ -649,8 +649,8 @@ async function update() {
       installedOk = true;
       break;
     }
-    if (index === 0 && uc.classifyClawhubFailure({ status: result.status, signal: result.signal, error: result.error }, `${result.stderr ?? ""}\n${result.error?.message ?? ""}`) === "stop") {
-      console.error("\n  ❌ ClawHub install failed without a confirmed availability error; npm was not tried. Review the failure above before retrying.");
+    if (index === 0 && uc.classifyClawhubFailure({ status: result.status, signal: result.signal, error: result.error }, `${result.stderr ?? ""}\n${result.error?.message ?? ""}`, { pkg: PKG, version: targetVersion }) === "stop") {
+      console.error("\n  ❌ ClawHub install failed without a single, unambiguous report that ClawHub cannot serve this version; npm was not tried. Review the failure above before retrying.");
       process.exit(1);
     }
   }

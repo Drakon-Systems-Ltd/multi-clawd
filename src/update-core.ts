@@ -40,38 +40,71 @@ export function exactTargetVersion(version: string | undefined): string | undefi
 }
 
 /**
- * Only a ClawHub availability failure permits a change of install source.
+ * Archive-verification and other terminal diagnostics. Any match anywhere in
+ * the captured output stops the update, whatever else the output says.
  *
- * Rule A: fallback evidence must be the last non-empty line of the captured
- * failure text, so an availability line followed by any other final error stops.
- * Rule B: the stop list scans the whole output and always wins.
- * Rule D: every fallback shape below is an OpenClaw message (cited); shapes
- * nobody can evidence were removed and fail safe to the manual `npm:` retry.
- *  - "Package not found on ClawHub." / "Version not found on ClawHub: n@v." and
- *    codes package_not_found / version_not_found: OpenClaw plugins install,
- *    clawhub install path (buildClawHubInstallFailure).
- *  - "ClawHub <path> failed (5xx): <body>": ClawHub client HTTP error text.
- *  - getaddrinfo ENOTFOUND / EAI_AGAIN whose host is clawhub.ai or a subdomain
- *    (whole-host match, optional port): Node DNS failure for ClawHub itself. A bare
- *    "fetch failed" or DNS for any other or lookalike host is not ClawHub-specific
- *    and stops.
- * Rule E: refused/reset/timed-out connections (ECONNREFUSED, ECONNRESET,
- * ETIMEDOUT) are not automatic; they stop.
+ * The archive-verification families are the messages the supported OpenClaw
+ * installer (2026.8.1, `installPluginFromClawHub`) prints for its
+ * `archive_integrity_mismatch` / `missing_archive_integrity` failures; the CLI
+ * prints the message, not the code, so the code alone is not enough:
+ *  - "ClawHub archive fallback verification failed|rejected|exceeded …"
+ *  - "ClawHub archive contents do not match files[] metadata for …"
+ *  - "ClawHub archive integrity mismatch for …"
+ *  - "ClawHub ClawPack integrity mismatch …", "ClawHub ClawPack npm integrity
+ *    mismatch …", "ClawHub ClawPack npm shasum mismatch …"
+ *  - "ClawHub version metadata for … has an invalid sha256hash|files[…] …",
+ *    "invalid expected ClawHub archive integrity: …"
+ */
+const TERMINAL_DIAGNOSTIC = new RegExp([
+  // Denial, policy and interruption.
+  String.raw`moderation|trust|policy|signature|security|malicious|quarantin|revoked|blocked|cancel(?:led|ed)?|abort`,
+  // Archive verification (families above) and generic digest failures.
+  String.raw`integrity|archive (?:fallback )?verification|archive contents do not match|files\[[^\]]*\]|clawpack|sha256|shasum|version metadata for`,
+  String.raw`\b(?:checksum|digest|hash)[ _-]+mismatch\b`,
+  // Structured codes, in case a future CLI prints them.
+  String.raw`clawhub_(?:download_blocked|security_unavailable)|archive_integrity_mismatch|missing_archive_integrity`,
+  // Transport failures do not show that ClawHub lacks the version (Rule E).
+  String.raw`\bE(?:CONNREFUSED|CONNRESET|TIMEDOUT|PIPE|HOSTUNREACH|NETUNREACH|AI_AGAIN|NOTFOUND)\b|fetch failed|socket hang up`,
+].join("|"), "i");
+
+/** Every line separator a terminal or JavaScript treats as a break. */
+const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
+
+/**
+ * Only an unambiguous ClawHub unavailability diagnostic for the requested
+ * version permits the one automatic retry on npm. Everything else stops.
+ *
+ * Rule A: the captured failure text must be exactly one non-empty line. Any
+ * second line (another error, a warning, a progress note) makes the cause
+ * ambiguous, and the update stops for a human to read it.
+ * Rule B: the terminal list above scans the whole output and always wins.
+ * Rule C: that single line must establish that ClawHub cannot serve the
+ * requested exact version. Accepted shapes are the supported OpenClaw
+ * installer's own messages (`mapClawHubRequestError`, ClawHub client errors),
+ * each with an optional `Error:` prefix:
+ *  - "Package not found on ClawHub." (HTTP 404 for the package);
+ *  - "Version not found on ClawHub: <pkg>@<version>." naming exactly the
+ *    requested package and version (HTTP 404 for the version);
+ *  - "ClawHub <path> failed (5xx): <body>" (ClawHub HTTP server error).
+ * Rule D: bare codes (package_not_found), DNS and connection failures, a bare
+ * "fetch failed", another package or version, and unsupported-spec,
+ * platform or engine errors are not automatic; they stop and leave the manual
+ * `npm:` retry to an operator who has confirmed the cause.
  */
 export function classifyClawhubFailure(result: {
   status: number | null;
   signal?: string | null;
   error?: unknown;
-}, output: string): "fallback" | "stop" {
+}, output: string, target: { pkg: string; version: string }): "fallback" | "stop" {
   if (result.status === 0 || result.signal || result.status === null || result.error != null || result.status >= 128) return "stop";
-  if (/moderation|integrity|trust|policy|signature|security|malicious|quarantin|revoked|blocked|cancel(?:led|ed)?|abort|clawhub_(?:download_blocked|security_unavailable|archive_integrity_mismatch)/i.test(output)) return "stop";
-  if (/\b(?:checksum|digest|hash)[ _-]+mismatch\b|\barchive verification failed\b/i.test(output)) return "stop";
-  const lines = output.split(/\r\n|[\r\n]/).map((line) => line.trim()).filter(Boolean);
-  const last = lines[lines.length - 1];
-  if (last === undefined) return "stop";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?(?:package not found on clawhub\b|version not found on clawhub\b|(?:package|version)_not_found\b)/i.test(last)) return "fallback";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?ClawHub \S+ failed \(5\d\d\)/.test(last)) return "fallback";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?getaddrinfo (?:ENOTFOUND|EAI_AGAIN) (?:[a-z0-9-]+\.)*clawhub\.ai(?::\d+)?$/i.test(last)) return "fallback";
+  if (!exactTargetVersion(target.version) || !target.pkg) return "stop";
+  if (TERMINAL_DIAGNOSTIC.test(output)) return "stop";
+  const lines = output.split(LINE_BREAK).map((line) => line.trim()).filter(Boolean);
+  if (lines.length !== 1) return "stop";
+  const line = lines[0].replace(/^Error:\s*/, "");
+  if (line === "Package not found on ClawHub.") return "fallback";
+  if (line === `Version not found on ClawHub: ${target.pkg}@${target.version}.`) return "fallback";
+  if (/^ClawHub \/\S* failed \(5\d\d\)(?:: .*)?$/.test(line)) return "fallback";
   return "stop";
 }
 

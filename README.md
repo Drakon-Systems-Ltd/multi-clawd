@@ -553,15 +553,22 @@ npx @drakon-systems/multi-clawd update
 One command: checks the registry, installs the chosen version from ClawHub, offers the gateway
 restart, and finishes with a doctor health check.
 
-`update` retries once from npm (the same exact version, `npm:` source) **only** when the final
-line of ClawHub's failure output is one of: package or version not found on ClawHub, a
-ClawHub HTTP 5xx failure, or a DNS failure (`getaddrinfo ENOTFOUND` / `EAI_AGAIN`) for the
-`clawhub.ai` host itself (or a subdomain). A bare `fetch failed`, DNS failure for any other or
-lookalike host, and anything
-else stops the update without trying npm, including security, integrity, policy and trust
-failures, interruption, refused, reset or timed-out connections, an unsupported platform or
-engine, an older OpenClaw rejecting the `clawhub:` spec, and any unclear error, even if an
-availability line appeared earlier. After a stop, retry by hand once you have read the failure:
+`update` retries once from npm (the same exact version, `npm:` source) **only** when ClawHub's
+failure output is a single line that establishes ClawHub cannot serve that version. The
+accepted lines are OpenClaw's own messages: `Package not found on ClawHub.`,
+`Version not found on ClawHub: @drakon-systems/multi-clawd@<version>.` naming the exact
+version being installed, or `ClawHub <path> failed (5xx): …` (a ClawHub HTTP 500–599 response).
+Any other output stops the update without trying npm or restarting the gateway. That includes a
+second line of any kind, archive-verification failures (`ClawHub archive fallback verification
+…`, `ClawHub archive contents do not match files[] metadata …`, ClawHub archive or ClawPack
+integrity or shasum mismatches, invalid version metadata), security, policy and trust failures,
+interruption, other HTTP statuses, a not-found message for another version, DNS failures,
+`fetch failed`, refused, reset or timed-out connections, an unsupported platform or engine,
+an older OpenClaw rejecting the `clawhub:` spec, and any unclear error.
+After a stop, read the failure first. Never switch to npm after an archive-verification,
+integrity, security, policy or trust failure, or after an interruption. Retry by hand only
+once you have confirmed that ClawHub cannot serve that exact version, for example a DNS or
+connection failure that you have traced to ClawHub itself:
 `openclaw plugins install npm:@drakon-systems/multi-clawd@<version> --pin --force`.
 (`npm i -g @drakon-systems/multi-clawd` once, and it's just `multi-clawd
 update` — with `multi-clawd setup`, `multi-clawd explain` (your setup in
