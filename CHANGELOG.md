@@ -6,21 +6,13 @@ versioning from v1.0.
 
 ## [Unreleased]
 
-### Fixed
-- Archive verification failures stop the updater even if a later diagnostic reports that ClawHub is unavailable (#206).
-
 ### Changed
-- **`multi-clawd update` retries from npm only when ClawHub's final error line is
-  an availability failure (#202).** The classifier now reads the last non-empty
-  line of the failure text: package/version not found on ClawHub, a ClawHub
-  HTTP 5xx, or a `getaddrinfo ENOTFOUND`/`EAI_AGAIN` failure for the `clawhub.ai`
-  host (or a subdomain, whole-host match) falls back. A generic `fetch failed` and DNS
-  failures for unrelated or lookalike hosts (e.g. `clawhub.ai.evil.example`) stop; anything else stops, even after an earlier availability line. An
-  unsupported platform or engine is no longer read as an unsupported spec, and
-  refused, reset and timed-out connections, plus the old-CLI "unknown option"
-  and "temporarily unavailable" shapes (no OpenClaw message to cite), now stop
-  and need the documented manual `npm:` retry. The stop list is unchanged and
-  still wins. README documents which cases are automatic.
+- `update` no longer falls back to npm automatically; on a ClawHub failure it stops and prints the manual npm-source command (#216, #240).
+  It makes one ClawHub install attempt with stdin, stdout and stderr on the terminal, so OpenClaw's
+  interactive install prompts work again. A failed install exits nonzero before npm and before any
+  gateway restart. An interrupted install never tries npm or restarts the gateway, but may end
+  before the manual command is printed. This supersedes the unreleased availability classifier
+  (#202) and its follow-up fix (#206).
 
 ### Fixed
 - **`multi-clawd account enable|disable` could fail when two changes shared a

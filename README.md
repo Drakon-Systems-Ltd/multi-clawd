@@ -553,15 +553,14 @@ npx @drakon-systems/multi-clawd update
 One command: checks the registry, installs the chosen version from ClawHub, offers the gateway
 restart, and finishes with a doctor health check.
 
-`update` retries once from npm (the same exact version, `npm:` source) **only** when the final
-line of ClawHub's failure output is one of: package or version not found on ClawHub, a
-ClawHub HTTP 5xx failure, or a DNS failure (`getaddrinfo ENOTFOUND` / `EAI_AGAIN`) for the
-`clawhub.ai` host itself (or a subdomain). A bare `fetch failed`, DNS failure for any other or
-lookalike host, and anything
-else stops the update without trying npm, including security, integrity, policy and trust
-failures, interruption, refused, reset or timed-out connections, an unsupported platform or
-engine, an older OpenClaw rejecting the `clawhub:` spec, and any unclear error, even if an
-availability line appeared earlier. After a stop, retry by hand once you have read the failure:
+`update` makes one ClawHub install attempt, with OpenClaw's prompts on your terminal. It has
+**no automatic npm fallback**. If the ClawHub install fails, `update` stops: it does not try npm,
+does not restart the gateway, exits nonzero and prints the manual npm-source retry for the exact
+version it was installing. If you interrupt the install (Ctrl-C at the terminal), `update` can end
+together with it before that message is printed; npm is still not tried and the gateway is still
+not restarted. Read the failure first. Never switch to npm after
+an archive-verification, integrity, security, policy or trust failure, or after an interruption.
+Run the retry by hand only once you have confirmed that ClawHub cannot serve that exact version:
 `openclaw plugins install npm:@drakon-systems/multi-clawd@<version> --pin --force`.
 (`npm i -g @drakon-systems/multi-clawd` once, and it's just `multi-clawd
 update` — with `multi-clawd setup`, `multi-clawd explain` (your setup in

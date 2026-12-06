@@ -3,60 +3,25 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
-import { classifyClawhubFailure, classifyInstallSource, exactTargetVersion, parseInstallRecord, pluginInstallAttempts } from "../src/update-core";
+import { classifyInstallSource, clawhubInstallArgs, exactTargetVersion, manualNpmInstallCommand, parseInstallRecord } from "../src/update-core";
 
 const PKG = "@drakon-systems/multi-clawd";
 const ROOT = join(dirname(new URL(import.meta.url).pathname), "..");
 const tempDirs: string[] = [];
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
+const RELEASE = `${PKG}@2.4.1`;
+const CLAWHUB_INSTALL = ["plugins", "install", `clawhub:${RELEASE}`, "--force"];
+/** The manual retry `update` prints after any ClawHub failure; never run automatically. */
+const MANUAL_NPM = `openclaw plugins install npm:${RELEASE} --pin --force`;
+
 describe("ClawHub install decisions", () => {
-  test("versioned ClawHub is first and has no npm-only pin flag", () => {
-    expect(pluginInstallAttempts(PKG, "2.4.1")).toEqual([
-      ["plugins", "install", `clawhub:${PKG}@2.4.1`, "--force"],
-      ["plugins", "install", `npm:${PKG}@2.4.1`, "--pin", "--force"],
-    ]);
+  test("update installs from versioned ClawHub with no npm-only pin flag", () => {
+    expect(clawhubInstallArgs(PKG, "2.4.1")).toEqual(CLAWHUB_INSTALL);
   });
 
-  test.each(["\r\n", "\r", "\n"])("archive decisions use complete lines (%j)", (separator) => {
-    const available = "Package not found on ClawHub.";
-    const mismatch = "checksum mismatch for downloaded archive";
-    const result = { status: 1 };
-    for (const lines of [[mismatch, available], [available, mismatch]]) {
-      expect(classifyClawhubFailure(result, lines.join(separator))).toBe("stop");
-    }
-    expect(classifyClawhubFailure(result, ["Checking package", available].join(separator))).toBe("fallback");
-  });
-
-  test("only identified availability failures can use npm", () => {
-    for (const message of ["Package not found on ClawHub.", "Version not found on ClawHub: pkg@2.4.1.", "package_not_found", "version_not_found", "ClawHub /api/v1/packages failed (503): upstream down", "fetch failed\ngetaddrinfo EAI_AGAIN clawhub.ai", "getaddrinfo ENOTFOUND clawhub.ai", "getaddrinfo ENOTFOUND www.clawhub.ai", "getaddrinfo EAI_AGAIN clawhub.ai:443", "Installing clawhub:pkg@2.4.1\nPackage not found on ClawHub."]) {
-      expect(classifyClawhubFailure({ status: 1 }, message), message).toBe("fallback");
-    }
-    for (const message of ["blocked by moderation", "ClawHub archive integrity mismatch", "clawhub_download_blocked", "clawhub_security_unavailable", "trust check failed: ETIMEDOUT", "install policy denied", "invalid signature", "Install cancelled.", "aborted", "unexpected failure",
-      // Rule A/C (#202): unsupported platform or engine is not an unsupported ClawHub spec.
-      "Installing clawhub:pkg@2.4.1: unsupported platform linux-riscv64", "clawhub:pkg@2.4.1 failed: unsupported engine node 18",
-      "unsupported spec clawhub:pkg", "unknown option clawhub:", "ClawHub is temporarily unavailable",
-      // Rule E (#202): refused, reset and timed-out connections are manual retries.
-      "connect ECONNREFUSED 203.0.113.1:443", "read ECONNRESET", "connect ETIMEDOUT 203.0.113.1:443",
-      // Host boundary (#202): generic fetch failures and unrelated or lookalike hosts are not ClawHub DNS.
-      "TypeError: fetch failed", "fetch failed", "getaddrinfo ENOTFOUND registry.example.com", "getaddrinfo EAI_AGAIN github.com", "getaddrinfo ENOTFOUND", "getaddrinfo ENOTFOUND clawhub.ai.evil.example", "getaddrinfo ENOTFOUND evilclawhub.ai", "getaddrinfo ENOTFOUND clawhub.ai.", "getaddrinfo ENOTFOUND clawhub-ai.example", "getaddrinfo ENOTFOUND notclawhub.ai",
-      // Rule A (#202): an earlier availability line never overrides an unrelated final error.
-      "ClawHub /api/v1/x failed (503), retrying\nEACCES: permission denied, mkdir '/x'", "getaddrinfo ENOTFOUND clawhub.ai\nENOSPC: no space left on device", "Package not found on ClawHub.\nchecksum mismatch for downloaded archive"]) {
-      expect(classifyClawhubFailure({ status: 1 }, message), message).toBe("stop");
-    }
-  });
-
-  test("interruption and spawn errors stop even after an availability diagnostic", () => {
-    const output = "getaddrinfo ENOTFOUND clawhub.ai";
-    for (const result of [
-      { status: null, signal: "SIGINT" },
-      { status: 130 },
-      { status: 143 },
-      { status: null },
-      { status: 1, error: new Error("spawn failed") },
-    ]) {
-      expect(classifyClawhubFailure(result, output), JSON.stringify(result)).toBe("stop");
-    }
+  test("the manual npm retry names the exact version", () => {
+    expect(manualNpmInstallCommand(PKG, "2.4.1")).toBe(MANUAL_NPM);
   });
 
   test("target versions require an exact semver triplet", () => {
@@ -91,7 +56,19 @@ describe("ClawHub install decisions", () => {
   });
 });
 
-function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureTermination?: "SIGINT" | 130 }) {
+/**
+ * The parent environment with every OPENCLAW_* variable removed
+ * (OPENCLAW_HOME, OPENCLAW_STATE_DIR, OPENCLAW_CONFIG_PATH, OPENCLAW_PROFILE,
+ * ...), so scripts/_shared.mjs resolves every OpenClaw path under the
+ * temporary HOME and never reaches the real installation (#240 F8).
+ */
+function isolatedEnv(home: string, extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("OPENCLAW_")) env[key] = value;
+  return { ...env, HOME: home, ...extra };
+}
+
+function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130 }) {
   const dir = mkdtempSync(join(tmpdir(), "mc-85-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -110,14 +87,14 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
   writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: opts.installedVersion ?? "2.4.1" }));
   const log = join(dir, "calls.jsonl");
   const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
+  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
   chmodSync(openclaw, 0o755);
   const npm = join(bin, "npm");
   writeFileSync(npm, `#!${process.execPath}\nif (${JSON.stringify(opts.latestVersion ?? "2.4.1")} === 'missing') process.exit(1); console.log(${JSON.stringify(opts.latestVersion ?? "2.4.1")});\n`);
   chmodSync(npm, 0o755);
   const result = spawnSync(process.execPath, [join(app, "scripts", "cli.mjs"), "update"], {
     encoding: "utf8",
-    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" },
+    env: isolatedEnv(home, { PATH: `${bin}:${process.env.PATH}`, CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" }),
     timeout: 30000,
   });
   const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
@@ -125,90 +102,58 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
 }
 
 describe("multi-clawd update OpenClaw calls", () => {
-  test("tries ClawHub first and stops after success", () => {
-    const { result, installs } = fakeCli({ clawhubFails: false });
+  test("installs once from ClawHub and continues after success", () => {
+    const { result, installs, calls } = fakeCli({ clawhubFails: false });
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual([pluginInstallAttempts(PKG, "2.4.1")[0]]);
+    expect(installs).toEqual([CLAWHUB_INSTALL]);
+    expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(true);
   });
 
-  test("uses npm only after ClawHub fails and explains the caution", () => {
-    const { result, installs } = fakeCli({ clawhubFails: true });
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual([
-      ["plugins", "install", "clawhub:@drakon-systems/multi-clawd@2.4.1", "--force"],
-      ["plugins", "install", "npm:@drakon-systems/multi-clawd@2.4.1", "--pin", "--force"],
-    ]);
-    expect(result.stdout).toMatch(/falling back to npm.*source caution/);
-  });
-
-  test("plain ENOTFOUND with exit 1 falls back to npm", () => {
-    const { result, installs } = fakeCli({ clawhubFails: true, failure: "getaddrinfo ENOTFOUND clawhub.ai" });
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual(pluginInstallAttempts(PKG, "2.4.1"));
-  });
-
-  test.each([
-    "Installing clawhub:@drakon-systems/multi-clawd@2.4.1: unsupported platform linux-riscv64",
-    "clawhub:@drakon-systems/multi-clawd@2.4.1 failed: unsupported engine node 18",
-    "ClawHub /api/v1/packages failed (503), retrying\nEACCES: permission denied, mkdir '/x'",
-    "getaddrinfo ENOTFOUND clawhub.ai\nENOSPC: no space left on device",
-    "Package not found on ClawHub.\nchecksum mismatch for downloaded archive",
-    "checksum mismatch for downloaded archive\nPackage not found on ClawHub.",
-    "connect ECONNREFUSED 203.0.113.1:443",
-    "TypeError: fetch failed",
-    "fetch failed",
-    "getaddrinfo ENOTFOUND registry.example.com",
-    "getaddrinfo EAI_AGAIN clawhub.ai.evil.example",
-    "getaddrinfo ENOTFOUND evilclawhub.ai",
-  ])("ambiguous ClawHub failure stops before npm and gateway restart: %s", (failure) => {
-    const { result, installs, calls } = fakeCli({ clawhubFails: true, failure });
-    expect(result.status).not.toBe(0);
-    expect(installs).toEqual([pluginInstallAttempts(PKG, "2.4.1")[0]]);
-    expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(false);
+  /** #216/#240: any ClawHub failure stops; npm is never tried automatically. */
+  function expectStoppedWithManualRetry(run: ReturnType<typeof fakeCli>, version = "2.4.1") {
+    const { result, installs, calls } = run;
+    expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
+    expect(installs).toEqual([clawhubInstallArgs(PKG, version)]);
     expect(calls.some((a) => a[1] === "install" && String(a[2]).startsWith("npm:"))).toBe(false);
+    expect(calls.some((a) => a[0] === "gateway")).toBe(false);
     expect(result.stderr).toMatch(/npm was not tried/);
-  });
+    expect(result.stderr).toContain(manualNpmInstallCommand(PKG, version));
+  }
 
   test.each([
-    "fetch failed\ngetaddrinfo ENOTFOUND clawhub.ai",
-    "Version not found on ClawHub: @drakon-systems/multi-clawd@2.4.1.",
-    "ClawHub /api/v1/packages failed (503): down",
-  ])("availability failure as the final line still falls back: %s", (failure) => {
-    const { result, installs } = fakeCli({ clawhubFails: true, failure });
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual(pluginInstallAttempts(PKG, "2.4.1"));
+    "Package not found on ClawHub.",
+    `Version not found on ClawHub: ${RELEASE}.`,
+    "ClawHub /api/v1/packages/%40drakon-systems%2Fmulti-clawd failed (503)",
+    `ClawHub archive integrity mismatch for "${RELEASE}": expected sha256-aaa=, got sha256-bbb=.`,
+    "ClawHub archive fallback verification failed while reading the downloaded archive.",
+    "blocked by moderation",
+    "getaddrinfo ENOTFOUND clawhub.ai",
+    "unexpected failure",
+  ])("any ClawHub failure stops with one install, no npm and no gateway call: %j", (failure) => {
+    expectStoppedWithManualRetry(fakeCli({ clawhubFails: true, failure }));
   });
 
-  test.each(["SIGINT", 130] as const)("ENOTFOUND followed by %s stops before npm and gateway restart", (failureTermination) => {
-    const { result, installs, calls } = fakeCli({ clawhubFails: true, failure: "getaddrinfo ENOTFOUND clawhub.ai", failureTermination });
-    expect(result.status).not.toBe(0);
-    expect(installs).toEqual([pluginInstallAttempts(PKG, "2.4.1")[0]]);
-    expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(false);
-    expect(result.stderr).toMatch(/npm was not tried/);
+  test("a progress line on stdout before the failure still stops (no classification)", () => {
+    const run = fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureStdout: `Resolving clawhub:${RELEASE}…` });
+    expectStoppedWithManualRetry(run);
+  });
+
+  test.each(["SIGINT", 130] as const)("an interrupted ClawHub install (%s) stops with no npm and no gateway call", (failureTermination) => {
+    expectStoppedWithManualRetry(fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureTermination }));
   });
 
   test("an up-to-date npm install is offered migration to ClawHub", () => {
     const { result, installs } = fakeCli({ clawhubFails: false, trackedSource: "npm" });
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual([pluginInstallAttempts(PKG, "2.4.1")[0]]);
-  });
-
-  test("moderation rejection stops before npm and gateway restart", () => {
-    const { result, installs, calls } = fakeCli({ clawhubFails: true, failure: "blocked by moderation" });
-    expect(result.status).not.toBe(0);
-    expect(installs).toHaveLength(1);
-    expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(false);
-    expect(result.stderr).toMatch(/npm was not tried/);
+    expect(installs).toEqual([CLAWHUB_INSTALL]);
   });
 
   test("source migration pins the installed version even when registry is older", () => {
-    const { installs } = fakeCli({ clawhubFails: true, trackedSource: "npm", installedVersion: "3.0.0", latestVersion: "2.4.1" });
-    expect(installs).toEqual(pluginInstallAttempts(PKG, "3.0.0"));
+    expectStoppedWithManualRetry(fakeCli({ clawhubFails: true, trackedSource: "npm", installedVersion: "3.0.0", latestVersion: "2.4.1" }), "3.0.0");
   });
 
-  test("a changed registry target is pinned on both attempts", () => {
-    const { installs } = fakeCli({ clawhubFails: true, trackedSource: "npm", installedVersion: "2.3.0", latestVersion: "2.5.0" });
-    expect(installs).toEqual(pluginInstallAttempts(PKG, "2.5.0"));
+  test("a changed registry target is pinned exactly", () => {
+    expectStoppedWithManualRetry(fakeCli({ clawhubFails: true, trackedSource: "npm", installedVersion: "2.3.0", latestVersion: "2.5.0" }), "2.5.0");
   });
 
   test("missing or malformed target never starts an install", () => {
@@ -246,7 +191,7 @@ function fakeDoctor(opts: { installed: boolean; source?: string; customPath?: bo
   const run = () => {
     const result = spawnSync(process.execPath, [join(ROOT, "scripts", "doctor.mjs")], {
       encoding: "utf8",
-      env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: home, CALL_LOG: log },
+      env: isolatedEnv(home, { PATH: `${bin}:${process.env.PATH}`, CALL_LOG: log }),
       timeout: 30000,
     });
     expect(result.error).toBeUndefined();
