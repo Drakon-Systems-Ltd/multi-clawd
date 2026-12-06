@@ -99,6 +99,43 @@ class EmptyManifest(unittest.TestCase):
         self.assertIn(b"empty package manifest", run.stdout)
 
 
+class EmptyBaseManifest(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.repo = Repo(self._tmp.name)
+        self.base = self.repo.commit({"package.json": "", "README.md": "a\n"})
+
+    def cli(self, head):
+        run = subprocess.run([sys.executable, "-I", str(HERE / "goalpost_guard.py"), self.base, head,
+                              "--report-only"], env={**GIT_ENV, "PR_BODY": "## Deviations from the brief\n\nNone\n"},
+                             cwd=self.repo.dir, stdout=subprocess.PIPE)
+        return run.returncode, run.stdout
+
+    def test_repair_of_empty_base_manifest_is_not_an_input_error(self):
+        head = self.repo.commit({"package.json": '{"scripts":{"test":"vitest run"}}\n'})
+        self.assertIsNone(inspect(self.repo, self.base, head)["input_error"])
+        code, out = self.cli(head)
+        self.assertEqual(code, 0)
+        self.assertNotIn(b"Inspection incomplete", out)
+
+    def test_deleting_empty_base_manifest_exits_zero(self):
+        head = self.repo.commit({}, remove=["package.json"])
+        code, out = self.cli(head)
+        self.assertEqual(code, 0)
+        self.assertNotIn(b"Inspection incomplete", out)
+
+    def test_unrelated_change_with_empty_base_manifest_exits_zero(self):
+        head = self.repo.commit({"README.md": "b\n"})
+        self.assertEqual(self.cli(head)[0], 0)
+
+    def test_empty_head_manifest_still_errors(self):
+        base = self.repo.commit({"package.json": '{"scripts":{"test":"pytest"}}\n'})
+        head = self.repo.commit({"package.json": ""})
+        with self.assertRaisesRegex(guard.InputError, "empty package manifest"):
+            inspect(self.repo, base, head)
+
+
 class TemplateShowsFormat(unittest.TestCase):
     def setUp(self):
         self.text = (ROOT / ".github/pull_request_template.md").read_text()

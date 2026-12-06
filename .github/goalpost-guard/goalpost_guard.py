@@ -234,7 +234,7 @@ def shell_facts(command, facts):
             facts.mark("ci-ignore-failure", "shell")
 
 
-def ci_facts(path, src, facts):
+def ci_facts(path, src, facts, head=True):
     p = PurePosixPath(path)
     if workflow(path):
         run_indent = None
@@ -264,8 +264,11 @@ def ci_facts(path, src, facts):
     elif p.name == "package.json":
         # A present-but-empty manifest is an incomplete inspection, never a clean one.
         # A deleted file never reaches here: facts_for() skips non-regular new modes.
+        # An empty base-side file is the old state a PR may repair, so it has no scripts.
         if not src.strip():
-            raise InputError("Cannot inspect empty package manifest at " + ascii(path))
+            if head:
+                raise InputError("Cannot inspect empty package manifest at " + ascii(path))
+            return
         package = json.loads(src)
         if not isinstance(package, dict) or not isinstance(package.get("scripts", {}), dict):
             raise InputError("Cannot inspect package scripts at " + ascii(path))
@@ -317,7 +320,7 @@ def coverage_facts(path, src, facts):
                 facts.thresholds.setdefault(key, []).append(Decimal(m[0]))
 
 
-def facts_for(path, oid, mode, test):
+def facts_for(path, oid, mode, test, head=True):
     facts = Facts()
     if not mode.startswith("100"):
         return facts
@@ -338,7 +341,7 @@ def facts_for(path, oid, mode, test):
             src = data.decode("utf-8-sig")
             if p.suffix in JS | {".go"}:
                 brace_facts(src, facts, test, p.suffix == ".go")
-            ci_facts(path, src, facts)
+            ci_facts(path, src, facts, head)
             coverage_facts(path, src, facts)
     except (ValueError, SyntaxError, tokenize.TokenError, LookupError, RecursionError) as err:
         raise InputError("Cannot inspect " + ascii(path) + " (" + type(err).__name__ + ").") from err
@@ -376,7 +379,7 @@ def scan(base, head, patterns):
         now_test = nm.startswith("100") and new_live and is_test(new)
         if was_test and not now_test:
             rules["test-file-removed"] = LABELS["test-file-removed"]
-        before = facts_for(old, oi, om, was_test) if old_live else Facts()
+        before = facts_for(old, oi, om, was_test, head=False) if old_live else Facts()
         after = facts_for(new, ni, nm, now_test) if new_live else Facts()
         if was_test and now_test:
             lost = removed_cases(before, after)
