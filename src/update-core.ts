@@ -74,7 +74,8 @@ const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
  * Only an unambiguous ClawHub unavailability diagnostic for the requested
  * version permits the one automatic retry on npm. Everything else stops.
  *
- * Rule A: the captured failure text must be exactly one non-empty line. Any
+ * Rule A: the captured failure text (every stream the installer wrote: stdout,
+ * stderr and any spawn error, joined) must be exactly one non-empty line. Any
  * second line (another error, a warning, a progress note) makes the cause
  * ambiguous, and the update stops for a human to read it.
  * Rule B: the terminal list above scans the whole output and always wins.
@@ -85,7 +86,10 @@ const LINE_BREAK = /\r\n|[\n\v\f\r\u0085\u2028\u2029]/;
  *  - "Package not found on ClawHub." (HTTP 404 for the package);
  *  - "Version not found on ClawHub: <pkg>@<version>." naming exactly the
  *    requested package and version (HTTP 404 for the version);
- *  - "ClawHub <path> failed (5xx): <body>" (ClawHub HTTP server error).
+ *  - "ClawHub <path> failed (5xx)" (ClawHub HTTP server error) exactly, with
+ *    nothing after the status. A body (": unsupported engine node 18",
+ *    ": permission denied", ...) could name a non-availability cause, so any
+ *    text after the status is terminal.
  * Rule D: bare codes (package_not_found), DNS and connection failures, a bare
  * "fetch failed", another package or version, and unsupported-spec,
  * platform or engine errors are not automatic; they stop and leave the manual
@@ -104,7 +108,7 @@ export function classifyClawhubFailure(result: {
   const line = lines[0].replace(/^Error:\s*/, "");
   if (line === "Package not found on ClawHub.") return "fallback";
   if (line === `Version not found on ClawHub: ${target.pkg}@${target.version}.`) return "fallback";
-  if (/^ClawHub \/\S* failed \(5\d\d\)(?:: .*)?$/.test(line)) return "fallback";
+  if (/^ClawHub \/\S* failed \(5\d\d\)$/.test(line)) return "fallback";
   return "stop";
 }
 

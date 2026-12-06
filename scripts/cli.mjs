@@ -14,7 +14,7 @@
  * `update` wraps the whole upgrade dance — registry version check, the
  * ClawHub install with npm fallback, gateway restart, doctor.
  */
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { readFileSync, existsSync as existsSyncEarly } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -602,6 +602,32 @@ async function chain(args = []) {
   }
 }
 
+/**
+ * Run a child with stdin on the terminal while echoing stdout and stderr live
+ * and capturing both. Resolves with spawnSync-shaped fields.
+ */
+function runTeed(command, argv) {
+  return new Promise((resolvePromise) => {
+    let stdout = "";
+    let stderr = "";
+    let error;
+    let child;
+    try {
+      child = spawn(command, argv, { stdio: ["inherit", "pipe", "pipe"] });
+    } catch (err) {
+      resolvePromise({ status: null, signal: null, error: err, stdout, stderr });
+      return;
+    }
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => { stdout += chunk; process.stdout.write(chunk); });
+    child.stderr.on("data", (chunk) => { stderr += chunk; process.stderr.write(chunk); });
+    // A spawn error always stops; resolve even if "close" never follows.
+    child.on("error", (err) => { error = err; resolvePromise({ status: null, signal: null, error, stdout, stderr }); });
+    child.on("close", (status, signal) => resolvePromise({ status, signal, error, stdout, stderr }));
+  });
+}
+
 async function update() {
   let uc;
   try {
@@ -640,16 +666,16 @@ async function update() {
   for (const [index, argv] of uc.pluginInstallAttempts(PKG, targetVersion).entries()) {
     if (index === 1) console.log("\n  ClawHub install failed; falling back to npm. OpenClaw may show a source caution for npm installs.");
     console.log(`\n  ${DIM}openclaw ${argv.join(" ")}${RESET}`);
-    // stdin and stdout stay on the terminal so OpenClaw's install confirmation
-    // prompts still work; stderr (where OpenClaw reports failures) is captured
-    // to decide whether a ClawHub failure may fall back to npm, then echoed.
-    const result = spawnSync("openclaw", argv, { encoding: "utf8", stdio: ["inherit", "inherit", "pipe"] });
-    if (result.stderr) process.stderr.write(result.stderr);
+    // stdin stays on the terminal so OpenClaw's install confirmation prompts
+    // still work; stdout and stderr are echoed live AND captured, so the
+    // fallback decision reads the whole failure, not just one stream (#240 F3).
+    const result = await runTeed("openclaw", argv);
     if (result.status === 0 && !result.signal && !result.error) {
       installedOk = true;
       break;
     }
-    if (index === 0 && uc.classifyClawhubFailure({ status: result.status, signal: result.signal, error: result.error }, `${result.stderr ?? ""}\n${result.error?.message ?? ""}`, { pkg: PKG, version: targetVersion }) === "stop") {
+    const failureText = [result.stdout, result.stderr, result.error?.message ?? ""].join("\n");
+    if (index === 0 && uc.classifyClawhubFailure({ status: result.status, signal: result.signal, error: result.error }, failureText, { pkg: PKG, version: targetVersion }) === "stop") {
       console.error("\n  ❌ ClawHub install failed without a single, unambiguous report that ClawHub cannot serve this version; npm was not tried. Review the failure above before retrying.");
       process.exit(1);
     }

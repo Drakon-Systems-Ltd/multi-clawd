@@ -554,10 +554,13 @@ One command: checks the registry, installs the chosen version from ClawHub, offe
 restart, and finishes with a doctor health check.
 
 `update` retries once from npm (the same exact version, `npm:` source) **only** when ClawHub's
-failure output is a single line that establishes ClawHub cannot serve that version. The
+failure output (stdout and stderr together) is a single line that establishes ClawHub cannot
+serve that version. The
 accepted lines are OpenClaw's own messages: `Package not found on ClawHub.`,
 `Version not found on ClawHub: @drakon-systems/multi-clawd@<version>.` naming the exact
-version being installed, or `ClawHub <path> failed (5xx): …` (a ClawHub HTTP 500–599 response).
+version being installed, or exactly `ClawHub <path> failed (5xx)` (a ClawHub HTTP 500–599
+response with nothing after the status; a 5xx line carrying a body such as `: permission denied`
+stops).
 Any other output stops the update without trying npm or restarting the gateway. That includes a
 second line of any kind, archive-verification failures (`ClawHub archive fallback verification
 …`, `ClawHub archive contents do not match files[] metadata …`, ClawHub archive or ClawPack
