@@ -930,3 +930,22 @@ export function fallbackPoolAccount(pool: PoolVerdict[], nowMs?: number): string
 export function pickPoolAccountForLaunch(pool: PoolVerdict[], nowMs?: number, strategy: PoolStrategy = "ordered"): string {
   return choosePoolAccount(pool, strategy) ?? fallbackPoolAccount(pool, nowMs);
 }
+
+/**
+ * Strict drain: when no member is usable (ok / no_data), nothing may launch.
+ * Returns the member with the nearest future weekly reset (and that time) so
+ * the caller can fail with a clear "no account usable until <time>" message
+ * instead of re-testing a drained account. Undefined = something is usable.
+ */
+export function strictDrainWait(
+  pool: readonly PoolVerdict[],
+  nowMs: number,
+): { account: string | undefined; until: number | undefined } | undefined {
+  if (pool.some((m) => m.verdict === "ok" || m.verdict === "no_data")) return undefined;
+  let best: PoolVerdict | undefined;
+  for (const m of pool) {
+    if (m.sevenDayResetsAt === undefined || m.sevenDayResetsAt <= nowMs) continue;
+    if (!best || m.sevenDayResetsAt < (best.sevenDayResetsAt as number)) best = m;
+  }
+  return { account: best?.id, until: best?.sevenDayResetsAt };
+}

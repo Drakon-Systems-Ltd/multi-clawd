@@ -61,6 +61,10 @@
             "type": "number",
             "description": "Hand over when any rate-limit window's utilization reaches this fraction. Default 0.85."
           },
+          "strictDrain": {
+            "type": "boolean",
+            "description": "When true, a launch never re-tests or falls back onto a drained (exhausted, near-limit or credential-failed) account: if no member is usable the launch fails with a clear 'no account usable until <reset>' message naming the nearest weekly reset. Use with strategy reset-aware."
+          },
           "weeklyUtilizationThreshold": {
             "type": "number",
             "minimum": 0,

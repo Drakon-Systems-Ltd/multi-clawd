@@ -64,6 +64,7 @@ import {
   credentialFailureFor,
   lastAuthSuccessAt,
   overdueProbeAccount,
+  strictDrainWait,
   pickPoolAccountForLaunch,
   poolStrategy,
   sevenDayReset,
@@ -1469,6 +1470,8 @@ interface PoolConfig {
   accounts?: string[];
   /** Healthy-member preference; ordered preserves the original pool order. */
   strategy?: PoolStrategy;
+  /** Never launch on a drained member; with none usable, fail naming the nearest reset. */
+  strictDrain?: boolean;
   /** Spread strategy (#92): served launches inside this window count. Default 1h. */
   spreadWindowMs?: number;
   utilizationThreshold?: number;
@@ -1722,7 +1725,7 @@ export function registerPoolBackend(
       observedAt: v.health.observedAt,
       // #93: among near-limit members the one with the most headroom serves.
       utilization: v.health.utilization,
-      sevenDayResetsAt: strategy === "reset-aware"
+      sevenDayResetsAt: strategy === "reset-aware" || pool.strictDrain === true
         ? sevenDayReset(states.find((s) => s.id === v.id)?.state, options, now)
         : undefined,
     }));
@@ -1730,6 +1733,20 @@ export function registerPoolBackend(
     const poolVerdicts = strategy === "spread"
       ? withSpreadStats(rawVerdicts, spreadStatsFromHistory(readHistory(poolHistoryFile()), now, spreadWindowMs(pool.spreadWindowMs)))
       : rawVerdicts;
+    if (pool.strictDrain === true) {
+      const wait = strictDrainWait(poolVerdicts, now);
+      if (wait) {
+        const when = wait.until !== undefined ? new Date(wait.until).toISOString() : "an unknown time";
+        const text =
+          `pool ${poolId}: no account usable until ${when}` +
+          (wait.account ? ` (nearest weekly reset: ${wait.account})` : "") +
+          ` — every member is drained or its login is rejected`;
+        logger.warn(`[multi-clawd] ${text}`);
+        raiseAlert({ key: `pool-drained:${poolId}`, severity: "info", text });
+        throw new Error(`[multi-clawd] ${text}`);
+      }
+      alertState = clearAlert(alertState, `pool-drained:${poolId}`);
+    }
     const decision = decideStickySelection({
       verdicts: poolVerdicts,
       sticky: previousSticky,
