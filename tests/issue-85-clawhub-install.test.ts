@@ -68,7 +68,7 @@ function isolatedEnv(home: string, extra: Record<string, string>): NodeJS.Proces
   return { ...env, HOME: home, ...extra };
 }
 
-function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130 }) {
+function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130 | "parent-SIGINT"; spawnError?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "mc-85-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -86,19 +86,28 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
   writeFileSync(join(app, "scripts", "doctor.mjs"), "process.exit(0);\n");
   writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: opts.installedVersion ?? "2.4.1" }));
   const log = join(dir, "calls.jsonl");
+  // How the failing install ends. "parent-SIGINT" models a terminal Ctrl-C,
+  // which signals the whole foreground group: the updater (our parent) gets
+  // SIGINT first, then this child dies from its own SIGINT.
+  const terminate = opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')"
+    : opts.failureTermination === "parent-SIGINT" ? "process.kill(process.ppid, 'SIGINT'); setTimeout(() => process.kill(process.pid, 'SIGINT'), 300); return"
+    : `process.exit(${opts.failureTermination ?? 1})`;
   const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
+  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify({ tool: 'openclaw', args: a }) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { ${opts.spawnError ? "require('node:fs').unlinkSync(__filename); " : ""}console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${terminate}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
   chmodSync(openclaw, 0o755);
   const npm = join(bin, "npm");
-  writeFileSync(npm, `#!${process.execPath}\nif (${JSON.stringify(opts.latestVersion ?? "2.4.1")} === 'missing') process.exit(1); console.log(${JSON.stringify(opts.latestVersion ?? "2.4.1")});\n`);
+  writeFileSync(npm, `#!${process.execPath}\nrequire('node:fs').appendFileSync(process.env.CALL_LOG, JSON.stringify({ tool: 'npm', args: process.argv.slice(2) }) + '\\n');\nif (${JSON.stringify(opts.latestVersion ?? "2.4.1")} === 'missing') process.exit(1); console.log(${JSON.stringify(opts.latestVersion ?? "2.4.1")});\n`);
   chmodSync(npm, 0o755);
   const result = spawnSync(process.execPath, [join(app, "scripts", "cli.mjs"), "update"], {
     encoding: "utf8",
-    env: isolatedEnv(home, { PATH: `${bin}:${process.env.PATH}`, CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" }),
+    // With spawnError the stub deletes itself, so PATH must hold only the fake
+    // bin: otherwise the lookup would fall through to a real `openclaw`.
+    env: isolatedEnv(home, { PATH: opts.spawnError ? bin : `${bin}:${process.env.PATH}`, CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" }),
     timeout: 30000,
   });
-  const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
-  return { result, installs: calls.filter((args) => args[0] === "plugins" && args[1] === "install"), calls };
+  const sequence = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { tool: "openclaw" | "npm"; args: string[] });
+  const calls = sequence.filter((c) => c.tool === "openclaw").map((c) => c.args);
+  return { result, installs: calls.filter((args) => args[0] === "plugins" && args[1] === "install"), calls, sequence };
 }
 
 describe("multi-clawd update OpenClaw calls", () => {
@@ -116,6 +125,11 @@ describe("multi-clawd update OpenClaw calls", () => {
     expect(installs).toEqual([clawhubInstallArgs(PKG, version)]);
     expect(calls.some((a) => a[1] === "install" && String(a[2]).startsWith("npm:"))).toBe(false);
     expect(calls.some((a) => a[0] === "gateway")).toBe(false);
+    // npm runs once before the install, for the registry `npm view`, and never after it.
+    const npmCalls = run.sequence.filter((c) => c.tool === "npm").map((c) => c.args);
+    expect(npmCalls).toEqual([["view", PKG, "version"]]);
+    const installAt = run.sequence.findIndex((c) => c.tool === "openclaw" && c.args[1] === "install");
+    if (installAt >= 0) expect(run.sequence.slice(installAt + 1).some((c) => c.tool === "npm")).toBe(false);
     expect(result.stderr).toMatch(/npm was not tried/);
     expect(result.stderr).toContain(manualNpmInstallCommand(PKG, version));
   }
@@ -135,6 +149,28 @@ describe("multi-clawd update OpenClaw calls", () => {
 
   test("a progress line on stdout before the failure still stops (no classification)", () => {
     const run = fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureStdout: `Resolving clawhub:${RELEASE}…` });
+    expectStoppedWithManualRetry(run);
+    // stdio is inherited: the child's own output reaches the terminal unchanged
+    // (guards against piping it without echoing it back).
+    expect(run.result.stdout).toContain(`Resolving clawhub:${RELEASE}…`);
+    expect(run.result.stderr).toContain("Package not found on ClawHub.");
+  });
+
+  test("a spawn error on the install stops with the manual retry, no npm and no gateway call", () => {
+    const run = fakeCli({ clawhubFails: true, spawnError: true });
+    expect(run.result.status, `${run.result.stdout}\n${run.result.stderr}`).toBeGreaterThan(0);
+    expect(run.result.stderr).toMatch(/ENOENT/);
+    expect(run.result.stderr).toMatch(/npm was not tried/);
+    expect(run.result.stderr).toContain(MANUAL_NPM);
+    expect(run.installs).toHaveLength(0);
+    expect(run.calls.some((a) => a[0] === "gateway")).toBe(false);
+    expect(run.sequence.filter((c) => c.tool === "npm").map((c) => c.args)).toEqual([["view", PKG, "version"]]);
+  });
+
+  test("a Ctrl-C that also signals the updater still prints the manual retry", () => {
+    const run = fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureTermination: "parent-SIGINT" });
+    expect(run.result.signal).toBeNull();
+    expect(run.result.status).toBe(130);
     expectStoppedWithManualRetry(run);
   });
 
