@@ -554,9 +554,11 @@ One command: checks the registry, installs the chosen version from ClawHub, offe
 restart, and finishes with a doctor health check.
 
 `update` makes one ClawHub install attempt, with OpenClaw's prompts on your terminal. It has
-**no automatic npm fallback**. If the ClawHub install fails or is interrupted, `update` stops: it
-does not try npm, does not restart the gateway, exits nonzero and prints the manual npm-source
-retry for the exact version it was installing. Read the failure first. Never switch to npm after
+**no automatic npm fallback**. If the ClawHub install fails, `update` stops: it does not try npm,
+does not restart the gateway, exits nonzero and prints the manual npm-source retry for the exact
+version it was installing. If you interrupt the install (Ctrl-C at the terminal), `update` can end
+together with it before that message is printed; npm is still not tried and the gateway is still
+not restarted. Read the failure first. Never switch to npm after
 an archive-verification, integrity, security, policy or trust failure, or after an interruption.
 Run the retry by hand only once you have confirmed that ClawHub cannot serve that exact version:
 `openclaw plugins install npm:@drakon-systems/multi-clawd@<version> --pin --force`.

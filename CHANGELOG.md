@@ -6,14 +6,13 @@ versioning from v1.0.
 
 ## [Unreleased]
 
-### Fixed
-- Archive verification failures stop the updater even if a later diagnostic reports that ClawHub is unavailable (#206).
-
 ### Changed
 - `update` no longer falls back to npm automatically; on a ClawHub failure it stops and prints the manual npm-source command (#216, #240).
   It makes one ClawHub install attempt with stdin, stdout and stderr on the terminal, so OpenClaw's
-  interactive install prompts work again. Any failure, interruption included, exits nonzero before
-  npm and before any gateway restart. This supersedes the unreleased availability classifier (#202).
+  interactive install prompts work again. A failed install exits nonzero before npm and before any
+  gateway restart. An interrupted install never tries npm or restarts the gateway, but may end
+  before the manual command is printed. This supersedes the unreleased availability classifier
+  (#202) and its follow-up fix (#206).
 
 ### Fixed
 - **`multi-clawd account enable|disable` could fail when two changes shared a
