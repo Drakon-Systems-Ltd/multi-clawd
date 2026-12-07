@@ -26,53 +26,27 @@ export function decideUpdateAction(opts: {
   return compareVersions(opts.installed, opts.latest) < 0 ? "update" : "up-to-date";
 }
 
-export function pluginInstallAttempts(pkg: string, version: string): string[][] {
-  return [
-    ["plugins", "install", `clawhub:${pkg}@${version}`, "--force"],
-    ["plugins", "install", `npm:${pkg}@${version}`, "--pin", "--force"],
-  ];
+/**
+ * The single ClawHub install `update` runs. There is no automatic npm
+ * fallback (#216, #240): a ClawHub failure stops the update.
+ */
+export function clawhubInstallArgs(pkg: string, version: string): string[] {
+  return ["plugins", "install", `clawhub:${pkg}@${version}`, "--force"];
+}
+
+/**
+ * The manual npm-source retry `update` prints after a ClawHub failure. An
+ * operator runs it by hand, only after confirming ClawHub cannot serve that
+ * exact version; `update` never runs it.
+ */
+export function manualNpmInstallCommand(pkg: string, version: string): string {
+  return `openclaw plugins install npm:${pkg}@${version} --pin --force`;
 }
 
 /** Never pass an unknown or ambiguous version to either install source. */
 export function exactTargetVersion(version: string | undefined): string | undefined {
   return version && /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|[0-9A-Za-z-]*[A-Za-z-][0-9A-Za-z-]*))*)?$/.test(version)
     ? version : undefined;
-}
-
-/**
- * Only a ClawHub availability failure permits a change of install source.
- *
- * Rule A: fallback evidence must be the last non-empty line of the captured
- * failure text, so an availability line followed by any other final error stops.
- * Rule B: the stop list scans the whole output and always wins.
- * Rule D: every fallback shape below is an OpenClaw message (cited); shapes
- * nobody can evidence were removed and fail safe to the manual `npm:` retry.
- *  - "Package not found on ClawHub." / "Version not found on ClawHub: n@v." and
- *    codes package_not_found / version_not_found: OpenClaw plugins install,
- *    clawhub install path (buildClawHubInstallFailure).
- *  - "ClawHub <path> failed (5xx): <body>": ClawHub client HTTP error text.
- *  - getaddrinfo ENOTFOUND / EAI_AGAIN whose host is clawhub.ai or a subdomain
- *    (whole-host match, optional port): Node DNS failure for ClawHub itself. A bare
- *    "fetch failed" or DNS for any other or lookalike host is not ClawHub-specific
- *    and stops.
- * Rule E: refused/reset/timed-out connections (ECONNREFUSED, ECONNRESET,
- * ETIMEDOUT) are not automatic; they stop.
- */
-export function classifyClawhubFailure(result: {
-  status: number | null;
-  signal?: string | null;
-  error?: unknown;
-}, output: string): "fallback" | "stop" {
-  if (result.status === 0 || result.signal || result.status === null || result.error != null || result.status >= 128) return "stop";
-  if (/moderation|integrity|trust|policy|signature|security|malicious|quarantin|revoked|blocked|cancel(?:led|ed)?|abort|clawhub_(?:download_blocked|security_unavailable|archive_integrity_mismatch)/i.test(output)) return "stop";
-  if (/\b(?:checksum|digest|hash)[ _-]+mismatch\b|\barchive verification failed\b/i.test(output)) return "stop";
-  const lines = output.split(/\r\n|[\r\n]/).map((line) => line.trim()).filter(Boolean);
-  const last = lines[lines.length - 1];
-  if (last === undefined) return "stop";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?(?:package not found on clawhub\b|version not found on clawhub\b|(?:package|version)_not_found\b)/i.test(last)) return "fallback";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?ClawHub \S+ failed \(5\d\d\)/.test(last)) return "fallback";
-  if (/^(?:(?:[A-Za-z]*[Ee]rror|failed):\s*)?getaddrinfo (?:ENOTFOUND|EAI_AGAIN) (?:[a-z0-9-]+\.)*clawhub\.ai(?::\d+)?$/i.test(last)) return "fallback";
-  return "stop";
 }
 
 export type InstallRecord = {
@@ -234,7 +208,7 @@ export function registryCacheIsFresh(
  * Whether the INSTALLED PLUGIN is behind what npm publishes, and what to say.
  *
  * This exists because of a trap found on 1 Aug 2026: our installer pins the
- * plugin to a version (now via clawhub:pkg@version, with npm --pin as fallback), and OpenClaw then
+ * plugin to a version (now via clawhub:pkg@version; npm --pin only on a manual retry), and OpenClaw then
  * resolves registry metadata FOR THE PINNED SPEC. `openclaw plugins update
  * --all` therefore compares 1.6.0 against 1.6.0, reports "multi-clawd is up to
  * date (1.6.0)" and returns — while 1.7.1 sat on npm. OpenClaw has an honest
