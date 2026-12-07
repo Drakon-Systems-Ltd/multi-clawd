@@ -73,8 +73,10 @@ export function healWatchdogUnits(wds, { log = console.log, repair = true } = {}
       }
       if (plan.action !== "keep" && !repair) {
         log(`  ⏸ watchdog unit ${f} needs repair — left unchanged.`);
-        log("    Repairing it reloads the watchdog, which can restart the gateway. To repair it, run");
-        log("    `multi-clawd setup` from a terminal.");
+        log("    Repairing it through `multi-clawd setup` reloads the watchdog, and that can restart the gateway");
+        log("    at once. Setup's repair question takes a blank answer as yes. Wait until no turns are in flight, then run");
+        log("    `multi-clawd setup` from a terminal and answer on purpose.");
+        log("    Running `multi-clawd update` again does not repair the unit once the install is current.");
         continue;
       }
       refreshLauncher();

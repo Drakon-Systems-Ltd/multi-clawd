@@ -27,8 +27,10 @@ type Fixture = { cli: string; env: Record<string, string>; log: string; ttyStub:
 // exits. `openclaw plugins install` also records the install the way the real
 // one does (the plugin's package.json gets the requested version), so the CLI
 // reads back the version it asked for. The STUB_* variables turn on one fault
-// each; they are read by the stubs only, never by the CLI.
-function fixture({ doctorExit = 0 }: { doctorExit?: number } = {}): Fixture {
+// each; they are read by the stubs only, never by the CLI. `recordSource` and
+// `pluginVersion` set the install record `plugins inspect` answers with, before
+// and after the install.
+function fixture({ doctorExit = 0, recordSource = "clawhub", pluginVersion = "2.4.0" }: { doctorExit?: number; recordSource?: string; pluginVersion?: string } = {}): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "mc-233-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -46,10 +48,10 @@ function fixture({ doctorExit = 0 }: { doctorExit?: number } = {}): Fixture {
   writeFileSync(join(app, "scripts", "doctor.mjs"), `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.CALL_LOG, JSON.stringify(["doctor"]) + "\\n");\nprocess.exit(${doctorExit});\n`);
   writeFileSync(join(app, "scripts", "setup.mjs"), "process.exit(0);\n");
   const pluginManifest = join(plugin, "package.json");
-  writeFileSync(pluginManifest, JSON.stringify({ version: "2.4.0" }));
+  writeFileSync(pluginManifest, JSON.stringify({ version: pluginVersion }));
   const log = join(dir, "calls.jsonl");
   writeFileSync(log, "");
-  const record = JSON.stringify({ install: { source: "clawhub", version: "2.4.0", installPath: plugin } });
+  const record = JSON.stringify({ install: { source: recordSource, version: pluginVersion, installPath: plugin } });
   const openclaw = join(bin, "openclaw");
   writeFileSync(openclaw, [
     `#!${process.execPath}`,
@@ -63,7 +65,8 @@ function fixture({ doctorExit = 0 }: { doctorExit?: number } = {}): Fixture {
     "  if (process.env.STUB_INSTALL_RECORD !== 'off') writeFileSync(manifest, JSON.stringify({ version: a[2].slice(a[2].lastIndexOf('@') + 1) }));",
     "}",
     "if (a[0] === 'plugins' && a[1] === 'inspect') {",
-    `  console.log(${JSON.stringify(record)});`,
+    "  // Fault: once the install has run, OpenClaw holds no record for the plugin.",
+    `  console.log(process.env.STUB_RECORD_LOST === '1' && existsSync(installed) ? JSON.stringify({ install: null }) : ${JSON.stringify(record)});`,
     "  // Fault: the command disappears after the install was read back, so the restart cannot be started.",
     "  if (process.env.STUB_VANISH_AFTER_INSTALL === '1' && existsSync(installed)) unlinkSync(__filename);",
     "}",
@@ -215,6 +218,30 @@ describe("update on a terminal keeps the explicit choice (#233)", () => {
     expect(result.stdout).not.toMatch(/deferred/);
   }, 30000);
 
+  // Only `y` or `yes` (trimmed, any case) restarts. An answer that merely
+  // starts with a y is "no". Each case runs both halves on its own fixture.
+  test.each([
+    ["yikes", "yes"],
+    ["yeah", "YES"],
+    ["yy", "  Y  "],
+  ])("a typed %j does not restart the gateway; %j does", async (other, affirmative) => {
+    const declined = fixture();
+    const no = await runInteractive(declined, ["update"], [["Update now?", "y"], [RESTART_PROMPT, other]]);
+    expect(no.status, `${no.stdout}\n${no.stderr}`).toBe(0);
+    expect(no.unanswered).toBe(0);
+    expect(installs(declined)).toHaveLength(1);
+    expect(restarts(declined)).toEqual([]);
+    expect(no.stdout).toMatch(/the new version loads on the next gateway restart/);
+    expect(no.stdout).not.toMatch(/now on v/);
+
+    const accepted = fixture();
+    const yes = await runInteractive(accepted, ["update"], [["Update now?", "y"], [RESTART_PROMPT, affirmative]]);
+    expect(yes.status, `${yes.stdout}\n${yes.stderr}`).toBe(0);
+    expect(yes.unanswered).toBe(0);
+    expect(restarts(accepted)).toEqual([["gateway", "restart"]]);
+    expect(yes.stdout).toMatch(/done — now on v2\.4\.1/);
+  }, 60000);
+
   test("declining the install is unchanged: nothing installed, nothing restarted", async () => {
     const fx = fixture();
     const result = await runInteractive(fx, ["update"], [["Update now?", "n"]]);
@@ -248,6 +275,19 @@ function staleUnits(fx: Fixture): StaleUnits {
   return { plist, service, gone, before, launcher: join(fx.home, ".openclaw", "state", "multi-clawd", "watchdog-launcher.mjs") };
 }
 
+/**
+ * The hand-off to `setup` states the risk: the repair reloads the watchdog,
+ * which can restart the gateway at once; setup's repair question takes a blank
+ * answer as yes; and `update` will not repair the unit on a later run.
+ */
+function expectRepairWarning(stdout: string) {
+  const text = stdout.replace(/\s+/g, " ");
+  expect(text).toContain("reloads the watchdog, and that can restart the gateway at once");
+  expect(text).toContain("Setup's repair question takes a blank answer as yes");
+  expect(text).toMatch(/Wait until no turns are in flight, then run (`multi-clawd setup`|setup) from a terminal and answer on purpose/);
+  expect(text).toMatch(/`(multi-clawd )?update` again does not repair the unit once the install is current/);
+}
+
 /** Nothing was loaded, reloaded, enabled or started, and nothing on disk moved. */
 function expectUnitsUntouched(fx: Fixture, units: StaleUnits, stdout: string) {
   expect(schedulerCalls(fx)).toEqual([]);
@@ -261,6 +301,7 @@ function expectUnitsUntouched(fx: Fixture, units: StaleUnits, stdout: string) {
   expect(stdout).toContain("watchdog unit com.multi-clawd.eviction-watchdog.plist needs repair — left unchanged");
   expect(stdout).toContain("watchdog unit multi-clawd-eviction-watchdog.service needs repair — left unchanged");
   expect(stdout).toContain("`multi-clawd setup` from a terminal");
+  expectRepairWarning(stdout);
 }
 
 describe("update repairs a watchdog unit only after a typed yes to the restart (#233)", () => {
@@ -381,6 +422,15 @@ describe("update: an accepted restart that fails is a failure (#233)", () => {
     expect(result.stdout).not.toMatch(/done —/);
   }, 30000);
 
+  test("a failed doctor's hand-off to setup states what the watchdog repair risks", () => {
+    const fx = fixture({ doctorExit: 3 });
+    const result = runUnattended(fx, ["update"]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3);
+    expect(result.stdout).toMatch(/doctor found problems/);
+    expect(result.stdout).toContain(`npx ${PKG} setup`);
+    expectRepairWarning(result.stdout);
+  }, 30000);
+
   test("a declined restart is not a failure: exit 0", async () => {
     const fx = fixture();
     const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, "n"]], { STUB_RESTART_EXIT: "7" });
@@ -415,6 +465,46 @@ describe("update names one version only (#233)", () => {
     expect(result.stdout).not.toContain(RESTART_PROMPT);
     expect(restarts(fx)).toEqual([]);
     expect(result.stderr).toContain("install not confirmed");
+  }, 30000);
+});
+
+describe("update confirms the install from the post-install record only (#233)", () => {
+  /** Exit 1 before the restart question, the watchdog step and the doctor, with no "installed" claim. */
+  function expectNotConfirmed(fx: Fixture, units: StaleUnits, result: { status: number | null; stdout: string; stderr: string }) {
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(installs(fx)).toEqual([["plugins", "install", `clawhub:${PKG}@2.4.1`, "--force"]]);
+    expect(result.stderr).toContain("install not confirmed");
+    expect(`${result.stdout}${result.stderr}`).not.toMatch(/v2\.4\.[01] (is )?installed/);
+    expect(result.stdout).not.toMatch(/done —/);
+    expect(result.stdout).not.toMatch(/deferred/);
+    expect(result.stdout).not.toContain(RESTART_PROMPT);
+    expect(restarts(fx)).toEqual([]);
+    expect(schedulerCalls(fx)).toEqual([]);
+    expect(doctorRuns(fx)).toEqual([]);
+    expect(readFileSync(units.plist, "utf8")).toBe(units.before.plist);
+    expect(readFileSync(units.service, "utf8")).toBe(units.before.service);
+  }
+
+  test("no record after the install: a plugin directory at the requested version, found by discovery, confirms nothing", () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    // Where directory discovery looks: <HOME>/.openclaw/extensions/multi-clawd.
+    const discoverable = join(fx.home, ".openclaw", "extensions", "multi-clawd");
+    mkdirSync(discoverable, { recursive: true });
+    writeFileSync(join(discoverable, "openclaw.plugin.json"), "{}");
+    writeFileSync(join(discoverable, "package.json"), JSON.stringify({ version: "2.4.1" }));
+    const result = runUnattended(fx, ["update"], "", { STUB_RECORD_LOST: "1" });
+    expectNotConfirmed(fx, units, result);
+    expect(result.stderr).toContain("OpenClaw returned no record for the plugin after the install");
+  }, 30000);
+
+  test("same-version migration: a record that still says npm after the install is not confirmed", () => {
+    const fx = fixture({ recordSource: "npm", pluginVersion: "2.4.1" });
+    const units = staleUnits(fx);
+    const result = runUnattended(fx, ["update"]);
+    expect(result.stdout).toContain("tracked as an npm install");
+    expectNotConfirmed(fx, units, result);
+    expect(result.stderr).toContain("the install record still shows source `npm`, not `clawhub`");
   }, 30000);
 });
 

@@ -231,6 +231,20 @@ async function askYes(question, dflt = true) {
   return a.startsWith("y");
 }
 
+/**
+ * The gateway-restart question (#233). Only `y` or `yes` (trimmed, any case)
+ * is a yes: a blank line, `yikes` and every other answer are "no", and so is a
+ * run with no terminal. That is a terminal and an explicit affirmative answer;
+ * it is not proof that a person is present.
+ */
+async function askExplicitYes(question) {
+  if (!process.stdin.isTTY) return false;
+  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+  const a = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
+  rl.close();
+  return a === "y" || a === "yes";
+}
+
 /** This package's own version (the CLI half). */
 /**
  * Why a `dist/` import failed, in the user's terms.
@@ -655,21 +669,38 @@ async function update() {
   // The install command exiting 0 does not say which version is on disk, so the
   // install record is read back before anything below names a version. From
   // here on the run names one version only: the one it asked for.
+  //
+  // The confirmation rests on the record OpenClaw holds after the install and
+  // on nothing else. A plugin directory found by discovery proves nothing about
+  // this install, so there is no discovery here: no record is not confirmed.
+  // The version comes from the record's own installPath when it has one, else
+  // from the record's version. The record must also say `clawhub`: a record
+  // still showing another source means the ClawHub install did not take, which
+  // is the only check a same-version npm → ClawHub migration can fail.
   const updatedSource = trackedInstallRecord(uc);
-  const recordedVersion = installedVersion(updatedSource?.installPath) ?? updatedSource?.version;
-  if (recordedVersion !== targetVersion) {
-    console.error(
-      `\n  ❌ install not confirmed — requested v${targetVersion}, but the install record ${recordedVersion ? `shows v${recordedVersion}` : "could not be read"}.`,
-    );
+  let notConfirmed;
+  if (!updatedSource) {
+    notConfirmed = `requested v${targetVersion}, but the install record could not be read: OpenClaw returned no record for the plugin after the install`;
+  } else {
+    const recordedVersion = updatedSource.installPath ? installedVersion(updatedSource.installPath) : updatedSource.version;
+    if (recordedVersion !== targetVersion) {
+      notConfirmed = `requested v${targetVersion}, but the install record ${recordedVersion ? `shows v${recordedVersion}` : "names no version that could be read"}`;
+    } else if (updatedSource.source !== "clawhub") {
+      notConfirmed = `the install record still shows source \`${updatedSource.source}\`, not \`clawhub\``;
+    }
+  }
+  if (notConfirmed) {
+    console.error(`\n  ❌ install not confirmed — ${notConfirmed}.`);
     console.error("    The gateway was not restarted and the watchdog was left as it is.");
     console.error("    Run `multi-clawd doctor` to check the install.");
     process.exit(1);
   }
-  // A restart interrupts every running turn, so it needs a person's explicit
-  // answer (#233). Without a terminal there is nobody to give one — and the
-  // caller may itself be a turn running on this gateway — so the restart is
-  // deferred, never defaulted to yes. Input piped to stdin is not an answer,
-  // and on a terminal a blank line is "no": only a typed yes restarts.
+  // A restart interrupts every running turn, so it needs a terminal and an
+  // explicit affirmative answer (#233). Without a terminal there is nothing to
+  // answer — and the caller may itself be a turn running on this gateway — so
+  // the restart is deferred, never defaulted to yes. Input piped to stdin is
+  // not an answer, and on a terminal only `y` or `yes` restarts: a blank line
+  // and every other answer are "no".
   let restartAccepted = false;
   let restartFailure;
   if (!process.stdin.isTTY) {
@@ -677,7 +708,7 @@ async function update() {
     console.log("    (including an assistant or script that started this update).");
     console.log(`    v${targetVersion} is installed but not loaded. When no turns are in flight, run`);
     console.log("    `openclaw gateway restart` yourself from a terminal.");
-  } else if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)", false)) {
+  } else if (await askExplicitYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
     restartAccepted = true;
     const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
     if (r.error) restartFailure = `could not be started: ${r.error.code ?? r.error.message}`;
@@ -690,10 +721,11 @@ async function update() {
   // Repairing a watchdog unit reloads it, and a reloaded watchdog can restart
   // the gateway on its own: launchd runs a loaded unit at once (RunAtLoad), and
   // a watchdog run restarts the gateway when an eviction is pending and it sees
-  // no turn in flight. That is only acceptable in a run where a person typed
-  // yes to the restart just above. In every other run (no terminal, declined,
-  // blank answer) a unit that needs repair is reported and left exactly as it
-  // is: no file written, no scheduler command (#233).
+  // no turn in flight. That is only acceptable in a run where the restart
+  // question just above got an explicit yes on a terminal. In every other run
+  // (no terminal, declined, blank or any other answer) a unit that needs repair
+  // is reported and left exactly as it is: no file written, no scheduler
+  // command (#233).
   await healWatchdogUnit({ repair: restartAccepted });
   await offerDirectSync();
   await offerCliSelfUpdate(uc);
@@ -707,7 +739,11 @@ async function update() {
     console.error("    `openclaw gateway restart` yourself from a terminal.");
   };
   if (doc.status !== 0) {
-    console.log(`\n  ⚠ doctor found problems — if it flagged the watchdog, run ${BOLD}npx ${PKG} setup${RESET} to repair it.`);
+    console.log("\n  ⚠ doctor found problems — see above.");
+    console.log(`    If it flagged the watchdog: repairing it through ${BOLD}npx ${PKG} setup${RESET} reloads the watchdog,`);
+    console.log("    and that can restart the gateway at once. Setup's repair question takes a blank answer as yes.");
+    console.log("    Wait until no turns are in flight, then run setup from a terminal and answer on purpose.");
+    console.log("    Running `update` again does not repair the unit once the install is current.");
     if (restartFailure) reportRestartFailure();
     process.exit(doc.status ?? 1);
   }
