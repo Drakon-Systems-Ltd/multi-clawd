@@ -1136,14 +1136,14 @@ if (watchdogFound) {
       if (target && !existsSync(target)) orphan = { file: join(d, f), target };
       else if (target && /[\\/]npm[\\/]projects[\\/]/.test(target)) {
         warn(
-          `watchdog unit ${join(d, f)} points INTO the npm install dir — regenerated on every update, so it WILL orphan. Run the setup wizard (or \`update\`) to move it to the stable launcher.`,
+          `watchdog unit ${join(d, f)} points INTO the npm install dir — regenerated on every update, so it WILL orphan. The setup wizard (\`multi-clawd setup\`) moves it to the stable launcher. That repair reloads the watchdog, and that can restart the gateway at once. Setup's repair question takes a blank answer as yes. Wait until no turns are in flight, then run setup from a terminal and answer on purpose. Running \`update\` again does not repair the unit once the install is current.`,
         );
       }
     }
   }
   if (orphan) {
     bad(
-      `watchdog unit ${orphan.file} points at a MISSING script (${orphan.target}) — it fails silently every tick. Repoint it at ${join(EXT_DIR, "scripts", "eviction-watchdog.mjs")} or run the setup wizard to repair.`,
+      `watchdog unit ${orphan.file} points at a MISSING script (${orphan.target}) — it fails silently every tick. The setup wizard (\`multi-clawd setup\`) repairs it. That repair reloads the watchdog, and that can restart the gateway at once. Setup's repair question takes a blank answer as yes. Wait until no turns are in flight, then run setup from a terminal and answer on purpose. Running \`update\` again does not repair the unit once the install is current.`,
     );
   } else ok("watchdog scheduled");
 } else if (watchdogQueried) {

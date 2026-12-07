@@ -26,7 +26,7 @@ same model, next account, full harness on every hop.
 ```bash
 npm i -g @drakon-systems/multi-clawd   # the CLI (once)
 
-multi-clawd update    # install (or update) the OpenClaw plugin — right flags, restart, doctor
+multi-clawd update    # install (or update) the OpenClaw plugin — right flags, doctor; the restart is asked for on a terminal and deferred without one
 multi-clawd setup     # guided wizard: accounts, isolated second login, pool, watchdog
 multi-clawd login claw2   # launch the right Claude sign-in for an account (or re-auth it)
 multi-clawd explain   # your whole setup in plain English — accounts, chain, live health
@@ -371,9 +371,14 @@ What this means in practice:
   it follows whichever instance last ran `setup` or `update`: an existing unit
   that runs another instance's launcher, or the right launcher without this
   instance's variables, is reported as not serving this instance and rewritten
-  (after a yes in `setup`; automatically by `update`'s self-heal), with the
-  previous unit kept next to it as a `.bak-…` copy. The gateway plugin and shim
-  take the variables from the gateway process that loads them.
+  (after a yes in `setup`; by `update` only in a run where you typed `y` or
+  `yes` to its gateway-restart question on a terminal), with the previous unit
+  kept next to it as a `.bak-…` copy. In every other `update` run the unit is
+  reported and left as it is, and nothing is written. Repairing it through
+  `setup` reloads the watchdog, and that can restart the gateway at once;
+  setup's repair question takes a blank answer as yes, so wait until no turns
+  are in flight and answer on purpose. The gateway plugin and shim take the
+  variables from the gateway process that loads them.
 
 ## Platform support
 
@@ -396,7 +401,9 @@ npm i -g @drakon-systems/multi-clawd && multi-clawd update
 ```
 
 `update` installs from ClawHub first, offers the gateway
-restart, and finishes with a doctor health check.
+restart on a terminal (only a typed `y` or `yes` restarts; without a terminal the
+restart is deferred and you run `openclaw gateway restart` yourself when no turns are
+in flight), and finishes with a doctor health check.
 
 > ### ⚠️ Keeping up to date: there are two halves
 >
@@ -551,7 +558,8 @@ npx @drakon-systems/multi-clawd update
 ```
 
 One command: checks the registry, installs the chosen version from ClawHub, offers the gateway
-restart, and finishes with a doctor health check.
+restart on a terminal (only a typed `y` or `yes` restarts; without a terminal the restart is
+deferred), and finishes with a doctor health check.
 
 `update` makes one ClawHub install attempt, with OpenClaw's prompts on your terminal. It has
 **no automatic npm fallback**. If the ClawHub install fails, `update` stops: it does not try npm,

@@ -231,18 +231,105 @@ async function askYes(question, dflt = true) {
   return a.startsWith("y");
 }
 
+/** Exit code for a Ctrl-C at an `update` question (128 + SIGINT). */
+const UPDATE_CANCELLED = 130;
+let updateInputEnded = false;
+let updateInputWatched = false;
+
 /**
- * The gateway-restart question (#233). Only `y` or `yes` (trimmed, any case)
- * is a yes: a blank line, `yikes` and every other answer are "no", and so is a
- * run with no terminal. That is a terminal and an explicit affirmative answer;
- * it is not proof that a person is present.
+ * One question on the `update` path (#233). Resolves to "yes", "no", "eof" or
+ * "cancel". `askYes` above is left as it is for its other callers.
+ *
+ * - No terminal: no question is asked. The answer is `dflt`, as before, except
+ *   for an `explicit` question, which is "no".
+ * - `explicit` (the gateway-restart question): only `y` or `yes` (trimmed, any
+ *   case) is a yes. A blank line, `yikes` and every other answer are "no". That
+ *   is a terminal and an explicit affirmative answer; it is not proof that a
+ *   person is present.
+ * - Otherwise a blank line is `dflt` and an answer starting with `y` is a yes,
+ *   as `askYes` does.
+ * - End of input is "eof": never a yes and never a blank answer. Once input
+ *   has ended, every later question in the same run answers "eof" at once
+ *   without being asked. Text that was typed but not ended with a newline when
+ *   input closed is not an answer either.
+ * - Ctrl-C at the question (or SIGINT while it is open) is "cancel".
  */
-async function askExplicitYes(question) {
-  if (!process.stdin.isTTY) return false;
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
-  const a = (await rl.question(`${question} [y/N] `)).trim().toLowerCase();
-  rl.close();
-  return a === "y" || a === "yes";
+function askOnUpdate(question, { dflt = true, explicit = false } = {}) {
+  if (!process.stdin.isTTY) return Promise.resolve(!explicit && dflt ? "yes" : "no");
+  if (!updateInputWatched) {
+    updateInputWatched = true;
+    // Registered before any readline interface, so it runs before readline's
+    // own end handler flushes an unterminated line.
+    process.stdin.once("end", () => {
+      updateInputEnded = true;
+    });
+  }
+  if (updateInputEnded || process.stdin.readableEnded || process.stdin.destroyed) {
+    updateInputEnded = true;
+    return Promise.resolve("eof");
+  }
+  return new Promise((settle) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    let settled = false;
+    const finish = (outcome) => {
+      if (settled) return;
+      settled = true;
+      process.removeListener("SIGINT", onInterrupt);
+      rl.close();
+      settle(outcome);
+    };
+    const onInterrupt = () => finish("cancel");
+    rl.on("line", (line) => {
+      if (updateInputEnded) return finish("eof");
+      const a = line.trim().toLowerCase();
+      if (explicit) return finish(a === "y" || a === "yes" ? "yes" : "no");
+      if (!a) return finish(dflt ? "yes" : "no");
+      return finish(a.startsWith("y") ? "yes" : "no");
+    });
+    rl.on("SIGINT", onInterrupt);
+    rl.on("close", () => {
+      if (settled) return;
+      updateInputEnded = true;
+      finish("eof");
+    });
+    process.once("SIGINT", onInterrupt);
+    rl.setPrompt(`${question} ${explicit || !dflt ? "[y/N]" : "[Y/n]"} `);
+    rl.prompt();
+  });
+}
+
+/**
+ * The one acceptance rule for the plugin's install record (#233), used before
+ * the install and again at read-back, so a state that fails read-back can never
+ * be reported as current on the next run.
+ *
+ * - `tracked`: OpenClaw holds a record. The version is read from the record's
+ *   own `installPath` when it names one, else it is the record's `version`. An
+ *   empty `installPath` counts as absent. Directory discovery is not consulted.
+ * - `unreadable`: the record names an `installPath` and no version can be read
+ *   there. The record's `version` is not used as a fallback.
+ * - `untracked`: no record, but directory discovery found a plugin directory.
+ *   Only reported when `discover` is set (before the install); a directory
+ *   found by discovery confirms nothing about an install.
+ * - `none`: no record (and, with `discover`, no directory either).
+ *
+ * This covers what the install record and the directory discovery in
+ * _shared.mjs return. A link that lives outside discovery and has no record
+ * looks the same as "not installed" here.
+ */
+function installState(uc, { discover }) {
+  const record = trackedInstallRecord(uc);
+  if (!record) {
+    const dir = discover ? resolveInstallDir() : undefined;
+    return dir ? { state: "untracked", dir } : { state: "none" };
+  }
+  if (record.installPath) {
+    const version = installedVersion(record.installPath);
+    return typeof version === "string" && version
+      ? { state: "tracked", record, version }
+      : { state: "unreadable", record };
+  }
+  return { state: "tracked", record, version: record.version };
 }
 
 /** This package's own version (the CLI half). */
@@ -630,8 +717,34 @@ async function update() {
     console.error("  ❌ the `openclaw` CLI is not on PATH — install OpenClaw first.");
     process.exit(1);
   }
-  const source = trackedInstallRecord(uc);
-  const installed = installedVersion(source?.installPath) ?? source?.version;
+  // What is installed is decided by the install record OpenClaw holds, under
+  // the same rule the read-back below uses (installState). Three states stop
+  // here, before the registry is asked and before anything is changed.
+  const before = installState(uc, { discover: true });
+  const changedNothing = "`update` has changed nothing: no install, no gateway restart, no watchdog change.";
+  if (before.state === "untracked") {
+    console.error(`  ❌ a plugin directory was found at ${before.dir}, but OpenClaw holds no install record for it.`);
+    console.error("    The install is unverified: a directory found on disk does not say what OpenClaw loads.");
+    console.error(`    ${changedNothing}`);
+    console.error("    Run `multi-clawd doctor` to check the install. To replace it with a tracked install, run by hand:");
+    console.error(`      openclaw ${uc.clawhubInstallArgs(PKG, "<version>").join(" ")}`);
+    process.exit(1);
+  }
+  const source = before.record;
+  if (source && source.source !== "clawhub" && source.source !== "npm") {
+    const tracked = before.state === "tracked" && before.version ? `v${before.version}` : "version not readable";
+    console.error(`  ❌ this plugin is tracked as a \`${source.source}\` install (${tracked}).`);
+    console.error("    `update` only manages ClawHub installs.");
+    console.error(`    ${changedNothing}`);
+    process.exit(1);
+  }
+  if (before.state === "unreadable") {
+    console.error(`  ❌ the install record points at ${source.installPath}, and that path cannot be read (no package version found there).`);
+    console.error(`    ${changedNothing}`);
+    console.error("    Run `multi-clawd doctor` to check the install.");
+    process.exit(1);
+  }
+  const installed = before.version;
   process.stdout.write(`  checking registry… `);
   const latest = latestVersion();
   console.log(latest ? `latest is v${latest}` : "unreachable");
@@ -650,7 +763,13 @@ async function update() {
     console.error("  ❌ cannot install: no valid exact target version is available.");
     process.exit(1);
   }
-  if (!(await askYes(`  ${migrating ? "Reinstall from ClawHub" : action === "install" ? "Install" : "Update"} now?`))) return;
+  const installAnswer = await askOnUpdate(`  ${migrating ? "Reinstall from ClawHub" : action === "install" ? "Install" : "Update"} now?`);
+  if (installAnswer === "cancel") {
+    console.error("\n  ✋ cancelled — nothing was installed.");
+    process.exit(UPDATE_CANCELLED);
+  }
+  if (installAnswer === "eof") console.log("\n  ⏸ no answer received (input ended) — nothing was installed.");
+  if (installAnswer !== "yes") return;
   const argv = uc.clawhubInstallArgs(PKG, targetVersion);
   console.log(`\n  ${DIM}openclaw ${argv.join(" ")}${RESET}`);
   // One ClawHub attempt with stdin, stdout and stderr all on the terminal, so
@@ -674,20 +793,20 @@ async function update() {
   // on nothing else. A plugin directory found by discovery proves nothing about
   // this install, so there is no discovery here: no record is not confirmed.
   // The version comes from the record's own installPath when it has one, else
-  // from the record's version. The record must also say `clawhub`: a record
-  // still showing another source means the ClawHub install did not take, which
-  // is the only check a same-version npm → ClawHub migration can fail.
-  const updatedSource = trackedInstallRecord(uc);
+  // from the record's version (installState, the same rule as before the
+  // install). The record must also say `clawhub`: a record still showing
+  // another source means the ClawHub install did not take, which is the only
+  // check a same-version npm → ClawHub migration can fail.
+  const after = installState(uc, { discover: false });
   let notConfirmed;
-  if (!updatedSource) {
+  if (after.state === "none") {
     notConfirmed = `requested v${targetVersion}, but the install record could not be read: OpenClaw returned no record for the plugin after the install`;
-  } else {
-    const recordedVersion = updatedSource.installPath ? installedVersion(updatedSource.installPath) : updatedSource.version;
-    if (recordedVersion !== targetVersion) {
-      notConfirmed = `requested v${targetVersion}, but the install record ${recordedVersion ? `shows v${recordedVersion}` : "names no version that could be read"}`;
-    } else if (updatedSource.source !== "clawhub") {
-      notConfirmed = `the install record still shows source \`${updatedSource.source}\`, not \`clawhub\``;
-    }
+  } else if (after.state === "unreadable") {
+    notConfirmed = `requested v${targetVersion}, but the install record points at ${after.record.installPath}, and that path cannot be read`;
+  } else if (after.version !== targetVersion) {
+    notConfirmed = `requested v${targetVersion}, but the install record ${after.version ? `shows v${after.version}` : "names no version that could be read"}`;
+  } else if (after.record.source !== "clawhub") {
+    notConfirmed = `the install record still shows source \`${after.record.source}\`, not \`clawhub\``;
   }
   if (notConfirmed) {
     console.error(`\n  ❌ install not confirmed — ${notConfirmed}.`);
@@ -708,50 +827,99 @@ async function update() {
     console.log("    (including an assistant or script that started this update).");
     console.log(`    v${targetVersion} is installed but not loaded. When no turns are in flight, run`);
     console.log("    `openclaw gateway restart` yourself from a terminal.");
-  } else if (await askExplicitYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
-    restartAccepted = true;
-    const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
-    if (r.error) restartFailure = `could not be started: ${r.error.code ?? r.error.message}`;
-    else if (r.signal) restartFailure = `ended by ${r.signal}`;
-    else if (r.status !== 0) restartFailure = `exit ${r.status}`;
-    if (restartFailure) console.log(`  ⚠ gateway restart failed (${restartFailure}) — continuing with the remaining checks.`);
   } else {
-    console.log("  ⏳ remember: the new version loads on the next gateway restart.");
+    const restartAnswer = await askOnUpdate("\n  Restart the gateway to load it? (briefly interrupts running turns)", { explicit: true });
+    if (restartAnswer === "cancel") {
+      // A cancel stops the run here: no watchdog step, no doctor, no child
+      // process after the question.
+      console.error(`\n  ✋ cancelled — this update did not load the new version: v${targetVersion} is installed, the gateway was not restarted and the remaining checks were skipped.`);
+      process.exit(UPDATE_CANCELLED);
+    }
+    if (restartAnswer === "yes") {
+      restartAccepted = true;
+      const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
+      if (r.error) restartFailure = `could not be started: ${r.error.code ?? r.error.message}`;
+      else if (r.signal) restartFailure = `ended by ${r.signal}`;
+      else if (r.status !== 0) restartFailure = `exit ${r.status}`;
+      if (restartFailure) console.log(`  ⚠ gateway restart failed (${restartFailure}) — continuing with the remaining checks.`);
+    } else {
+      // End of input is a plain "no": the run finishes on the declined path.
+      if (restartAnswer === "eof") console.log("\n  ⏸ no answer received (input ended) — the gateway was not restarted.");
+      console.log("  ⏳ remember: the new version loads on the next gateway restart.");
+    }
   }
   // Repairing a watchdog unit reloads it, and a reloaded watchdog can restart
   // the gateway on its own: launchd runs a loaded unit at once (RunAtLoad), and
   // a watchdog run restarts the gateway when an eviction is pending and it sees
   // no turn in flight. That is only acceptable in a run where the restart
   // question just above got an explicit yes on a terminal. In every other run
-  // (no terminal, declined, blank or any other answer) a unit that needs repair
-  // is reported and left exactly as it is: no file written, no scheduler
-  // command (#233).
+  // (no terminal, declined, blank, any other answer, end of input) nothing is
+  // written and no scheduler command runs: a unit that needs repair is reported
+  // and left exactly as it is, and a healthy unit's launcher is not refreshed
+  // either (#233). After a failed restart the repair still runs: the operator
+  // said yes to an interruption on a terminal, which is the consent it needs.
   await healWatchdogUnit({ repair: restartAccepted });
-  await offerDirectSync();
-  await offerCliSelfUpdate(uc);
+  // Order (#233): watchdog step, direct sync offer, doctor from this run's own
+  // files, exit code decided, and only then the CLI update offer, because
+  // `npm i -g` replaces the directory doctor.mjs is spawned from.
+  let syncAnswer;
+  try {
+    syncAnswer = await offerDirectSync();
+  } catch (err) {
+    console.log(`  ⚠ the direct-sync step did not finish (${firstLine(err)}) — continuing with the health check.`);
+  }
+  if (syncAnswer === "cancel") {
+    console.error("\n  ✋ cancelled at the direct-sync question — the health check was skipped.");
+    process.exit(UPDATE_CANCELLED);
+  }
   console.log(`\n${BOLD}  health check${RESET}`);
   const doc = spawnSync(process.execPath, [join(__dirname, "doctor.mjs")], { stdio: "inherit" });
-  // An accepted restart that failed is a failed activation, not a deferral: the
-  // command exits non-zero so a caller can tell the two apart.
+  // An accepted restart whose command failed is reported as unverified, not as
+  // a deferral and not as "not loaded": the command may have restarted the
+  // gateway before it failed. The run exits non-zero so a caller can tell.
   const reportRestartFailure = () => {
-    console.error(`\n  ❌ v${targetVersion} is installed but not loaded — the gateway restart failed (${restartFailure}).`);
-    console.error("    The gateway may be down or still running the old version. Check it, then run");
-    console.error("    `openclaw gateway restart` yourself from a terminal.");
+    console.error(`\n  ❌ the gateway restart failed (${restartFailure}). v${targetVersion} is installed, but it is not known`);
+    console.error("    whether the new version is loaded: the gateway may be down, still running the old");
+    console.error("    version, or already running the new one. Check the gateway before restarting again.");
   };
-  if (doc.status !== 0) {
+  let exitCode = 0;
+  if (doc.error || doc.signal || doc.status === null) {
+    // Doctor ended by a signal or could not be started: it reported nothing,
+    // so this is not "doctor found problems".
+    const why = doc.error ? `could not be started: ${doc.error.code ?? doc.error.message}` : `ended by ${doc.signal ?? "a signal"}`;
+    console.log(`\n  ⚠ doctor did not finish (${why}) — the health check has no result.`);
+    console.log("    Run `multi-clawd doctor` yourself to get one.");
+    if (restartFailure) reportRestartFailure();
+    exitCode = 1;
+  } else if (doc.status !== 0) {
     console.log("\n  ⚠ doctor found problems — see above.");
     console.log(`    If it flagged the watchdog: repairing it through ${BOLD}npx ${PKG} setup${RESET} reloads the watchdog,`);
     console.log("    and that can restart the gateway at once. Setup's repair question takes a blank answer as yes.");
     console.log("    Wait until no turns are in flight, then run setup from a terminal and answer on purpose.");
     console.log("    Running `update` again does not repair the unit once the install is current.");
     if (restartFailure) reportRestartFailure();
-    process.exit(doc.status ?? 1);
-  }
-  if (restartFailure) {
+    exitCode = doc.status;
+  } else if (restartFailure) {
     reportRestartFailure();
-    process.exit(1);
+    exitCode = 1;
+  } else {
+    console.log(restartAccepted ? `\n  ✅ done — now on v${targetVersion}` : `\n  ✅ done — v${targetVersion} installed; it loads on the next gateway restart`);
   }
-  console.log(restartAccepted ? `\n  ✅ done — now on v${targetVersion}` : `\n  ✅ done — v${targetVersion} installed; it loads on the next gateway restart`);
+  // The CLI update never changes an exit code that is already non-zero. A
+  // Ctrl-C at its question is the one case that turns a zero into non-zero.
+  let cliAnswer;
+  try {
+    cliAnswer = await offerCliSelfUpdate(uc);
+  } catch (err) {
+    console.log(`  ⚠ the CLI update step did not finish (${firstLine(err)}).`);
+  }
+  if (cliAnswer === "cancel" && exitCode === 0) exitCode = UPDATE_CANCELLED;
+  if (exitCode !== 0) process.exit(exitCode);
+}
+
+/** The first line of an error, for a one-line report. */
+function firstLine(err) {
+  return String(err?.message ?? err).split("\n")[0].slice(0, 160);
 }
 
 /**
@@ -764,20 +932,26 @@ async function offerDirectSync() {
   const config = readOpenclawConfigSync();
   const accounts = config?.plugins?.entries?.["multi-clawd"]?.config?.accounts ?? [];
   if (!accounts.some((a) => a && a.direct !== undefined && a.direct !== false)) return;
-  if (!(await askYes("\n  Sync direct-route (anthropic/*) profiles and order now?"))) {
+  // Only `update` calls this, so it uses the update-path question: end of
+  // input skips the sync, and a Ctrl-C is handed back to the caller.
+  const answer = await askOnUpdate("\n  Sync direct-route (anthropic/*) profiles and order now?");
+  if (answer === "cancel") return answer;
+  if (answer !== "yes") {
     console.log(`  ${DIM}Skipped — run \`multi-clawd direct sync\` when you're ready.${RESET}`);
-    return;
+    return answer;
   }
   const r = spawnSync(process.execPath, [join(__dirname, "cli.mjs"), "direct", "sync", "--yes"], { stdio: "inherit" });
   if (r.status !== 0) console.log("  ⚠ direct sync reported problems — see above (`multi-clawd direct` for status).");
+  return answer;
 }
 
 /**
  * `update` upgrades the PLUGIN; this finishes the job by offering to upgrade
  * the CLI too, so "update" means what a user reasonably assumes it means.
  *
- * Runs LAST in the update flow on purpose: `npm i -g` replaces this package's
- * own directory, so nothing may dynamically import from it afterwards. Skipped
+ * Runs LAST in the update flow on purpose, after the doctor and after the exit
+ * code is decided: `npm i -g` replaces this package's own directory, so nothing
+ * may dynamically import or spawn from it afterwards. Skipped
  * silently when the halves already agree, and never forced — a global install
  * can need permissions we shouldn't assume, and npx users have nothing to
  * update at all.
@@ -800,9 +974,12 @@ async function offerCliSelfUpdate(uc) {
     console.log(`     Bring it up to date with: ${BOLD}${fix}${RESET}`);
     return;
   }
-  if (!(await askYes(`     Update the command now? (${fix})`))) {
-    console.log(`     ${DIM}Skipped — run \`${fix}\` when you're ready.${RESET}`);
-    return;
+  // Only `update` calls this, so it uses the update-path question: end of
+  // input and a Ctrl-C both skip the CLI update; the caller decides the exit.
+  const answer = await askOnUpdate(`     Update the command now? (${fix})`);
+  if (answer !== "yes") {
+    console.log(`${answer === "cancel" ? "\n" : ""}     ${DIM}Skipped — run \`${fix}\` when you're ready.${RESET}`);
+    return answer;
   }
   const r = spawnSync("npm", ["i", "-g", `${PKG}@latest`], { stdio: "inherit" });
   if (r.status === 0) {
@@ -810,6 +987,7 @@ async function offerCliSelfUpdate(uc) {
   } else {
     console.log(`  ⚠ that failed (permissions?) — run it yourself: ${BOLD}${fix}${RESET}`);
   }
+  return answer;
 }
 
 /**
@@ -821,8 +999,9 @@ async function healWatchdogUnit({ repair }) {
     const wds = await import(resolve(__dirname, "..", "dist", "watchdog-schedule.js"));
     const { healWatchdogUnits } = await import("./_watchdog-heal.mjs");
     healWatchdogUnits(wds, { repair });
-  } catch {
-    /* healing is best-effort; doctor still reports the truth */
+  } catch (err) {
+    // Best-effort, but never silent: a unit may not have been looked at.
+    console.log(`  ⚠ the watchdog step did not finish (${firstLine(err)}) — some units may not have been checked.`);
   }
 }
 

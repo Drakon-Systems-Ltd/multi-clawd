@@ -20,7 +20,7 @@ import { openclawInstanceEnv, WATCHDOG_LAUNCHER } from "./_shared.mjs";
 
 /**
  * @param wds the built watchdog-schedule module (dist/watchdog-schedule.js)
- * @param opts.repair false = a unit that needs repair is reported and left as it is: nothing written, nothing loaded (#233). Default true.
+ * @param opts.repair false = nothing is written and nothing is loaded: a unit that needs repair is reported and left as it is, and a healthy unit's launcher is not refreshed (#233). Default true.
  * @returns the unit files that were changed
  */
 export function healWatchdogUnits(wds, { log = console.log, repair = true } = {}) {
@@ -71,7 +71,12 @@ export function healWatchdogUnits(wds, { log = console.log, repair = true } = {}
         log(`  ⚠ watchdog unit ${f} left unchanged — ${err?.message ?? err}`);
         continue;
       }
-      if (plan.action !== "keep" && !repair) {
+      if (!repair) {
+        // Nothing is written without consent, a healthy unit's launcher
+        // included: the launcher is rewritten in place, so a scheduler tick
+        // could read it half-written and a failed write would leave a broken
+        // launcher behind (#233).
+        if (plan.action === "keep") continue;
         log(`  ⏸ watchdog unit ${f} needs repair — left unchanged.`);
         log("    Repairing it through `multi-clawd setup` reloads the watchdog, and that can restart the gateway");
         log("    at once. Setup's repair question takes a blank answer as yes. Wait until no turns are in flight, then run");
