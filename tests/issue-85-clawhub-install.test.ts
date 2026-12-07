@@ -68,7 +68,12 @@ function isolatedEnv(home: string, extra: Record<string, string>): NodeJS.Proces
   return { ...env, HOME: home, ...extra };
 }
 
-function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130 }) {
+/**
+ * `installLeavesNoRecord` switches off the stub's recording of a successful
+ * install: the install still exits 0, but `plugins inspect` keeps answering
+ * as it did before the install.
+ */
+function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130; installLeavesNoRecord?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "mc-85-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -87,7 +92,16 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
   writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: opts.installedVersion ?? "2.4.1" }));
   const log = join(dir, "calls.jsonl");
   const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
+  // A successful install is recorded the way a real one is: the requested
+  // version lands in the plugin's package.json, and `plugins inspect` then
+  // returns a record with that version and that installPath. Before the
+  // install, inspect answers with the starting state.
+  const manifest = join(plugin, "package.json");
+  const recorded = join(dir, "install-recorded");
+  const recordInstall = opts.installLeavesNoRecord
+    ? ""
+    : `if (a[0] === 'plugins' && a[1] === 'install' && process.env.CLAWHUB_FAIL !== '1') { writeFileSync(${JSON.stringify(manifest)}, JSON.stringify({ version: a[2].slice(a[2].lastIndexOf('@') + 1) })); writeFileSync(${JSON.stringify(recorded)}, ''); }\n`;
+  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync, existsSync, readFileSync, writeFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { const before = ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"}; const install = existsSync(${JSON.stringify(recorded)}) ? { source: 'clawhub', version: JSON.parse(readFileSync(${JSON.stringify(manifest)}, 'utf8')).version, installPath: ${JSON.stringify(plugin)} } : before; console.log(JSON.stringify({ install })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\n${recordInstall}process.exit(0);\n`);
   chmodSync(openclaw, 0o755);
   const npm = join(bin, "npm");
   writeFileSync(npm, `#!${process.execPath}\nif (${JSON.stringify(opts.latestVersion ?? "2.4.1")} === 'missing') process.exit(1); console.log(${JSON.stringify(opts.latestVersion ?? "2.4.1")});\n`);
@@ -102,11 +116,25 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
 }
 
 describe("multi-clawd update OpenClaw calls", () => {
-  test("installs once from ClawHub and continues after success", () => {
+  /** #233: this run has no terminal, so nobody typed yes to a restart. */
+  test("installs once from ClawHub and, with no terminal, defers the gateway restart", () => {
     const { result, installs, calls } = fakeCli({ clawhubFails: false });
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     expect(installs).toEqual([CLAWHUB_INSTALL]);
-    expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(true);
+    expect(calls.some((a) => a[0] === "gateway")).toBe(false);
+    expect(result.stdout).toContain("gateway restart deferred");
+  });
+
+  test("an install that exits 0 but leaves no readable record is not confirmed: exit 1 and no gateway call", () => {
+    const { result, installs, calls } = fakeCli({ clawhubFails: false, installLeavesNoRecord: true });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(installs).toEqual([CLAWHUB_INSTALL]);
+    expect(result.stderr).toContain("install not confirmed");
+    expect(result.stderr).toContain("could not be read");
+    expect(calls.some((a) => a[0] === "gateway")).toBe(false);
+    expect(`${result.stdout}${result.stderr}`).not.toMatch(/v2\.4\.1 (is )?installed/);
+    expect(result.stdout).not.toMatch(/done —/);
+    expect(result.stdout).not.toMatch(/deferred/);
   });
 
   /** #216/#240: any ClawHub failure stops; npm is never tried automatically. */
