@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -21,9 +21,14 @@ const RESTART_PROMPT = "Restart the gateway to load it?";
 const tempDirs: string[] = [];
 afterEach(() => { for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
-type Fixture = { cli: string; env: Record<string, string>; log: string; ttyStub: string };
+type Fixture = { cli: string; env: Record<string, string>; log: string; ttyStub: string; home: string; dir: string };
 
-function fixture(): Fixture {
+// The stubs are plain node scripts: each appends its argv to CALL_LOG and
+// exits. `openclaw plugins install` also records the install the way the real
+// one does (the plugin's package.json gets the requested version), so the CLI
+// reads back the version it asked for. The STUB_* variables turn on one fault
+// each; they are read by the stubs only, never by the CLI.
+function fixture({ doctorExit = 0 }: { doctorExit?: number } = {}): Fixture {
   const dir = mkdtempSync(join(tmpdir(), "mc-233-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -33,30 +38,67 @@ function fixture(): Fixture {
   mkdirSync(join(app, "scripts"), { recursive: true });
   mkdirSync(join(app, "dist"), { recursive: true });
   for (const d of [bin, home, plugin]) mkdirSync(d);
-  for (const file of ["cli.mjs", "_shared.mjs"]) copyFileSync(join(ROOT, "scripts", file), join(app, "scripts", file));
-  copyFileSync(join(ROOT, "dist", "update-core.js"), join(app, "dist", "update-core.js"));
+  // The real CLI, the real heal module and the real built modules they import:
+  // the watchdog repair branch runs for real, against the stubs below.
+  for (const file of ["cli.mjs", "_shared.mjs", "_watchdog-heal.mjs"]) copyFileSync(join(ROOT, "scripts", file), join(app, "scripts", file));
+  for (const file of ["update-core.js", "watchdog-schedule.js"]) copyFileSync(join(ROOT, "dist", file), join(app, "dist", file));
   writeFileSync(join(app, "package.json"), JSON.stringify({ type: "module", version: "2.4.1" }));
-  writeFileSync(join(app, "scripts", "doctor.mjs"), "process.exit(0);\n");
+  writeFileSync(join(app, "scripts", "doctor.mjs"), `import { appendFileSync } from "node:fs";\nappendFileSync(process.env.CALL_LOG, JSON.stringify(["doctor"]) + "\\n");\nprocess.exit(${doctorExit});\n`);
   writeFileSync(join(app, "scripts", "setup.mjs"), "process.exit(0);\n");
-  writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: "2.4.0" }));
+  const pluginManifest = join(plugin, "package.json");
+  writeFileSync(pluginManifest, JSON.stringify({ version: "2.4.0" }));
   const log = join(dir, "calls.jsonl");
   writeFileSync(log, "");
   const record = JSON.stringify({ install: { source: "clawhub", version: "2.4.0", installPath: plugin } });
   const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') console.log(${JSON.stringify(record)});\nprocess.exit(0);\n`);
+  writeFileSync(openclaw, [
+    `#!${process.execPath}`,
+    "const { appendFileSync, existsSync, unlinkSync, writeFileSync } = require('node:fs');",
+    "const a = process.argv.slice(2);",
+    `const manifest = ${JSON.stringify(pluginManifest)};`,
+    `const installed = ${JSON.stringify(join(dir, "install-ran"))};`,
+    "appendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');",
+    "if (a[0] === 'plugins' && a[1] === 'install') {",
+    "  writeFileSync(installed, '');",
+    "  if (process.env.STUB_INSTALL_RECORD !== 'off') writeFileSync(manifest, JSON.stringify({ version: a[2].slice(a[2].lastIndexOf('@') + 1) }));",
+    "}",
+    "if (a[0] === 'plugins' && a[1] === 'inspect') {",
+    `  console.log(${JSON.stringify(record)});`,
+    "  // Fault: the command disappears after the install was read back, so the restart cannot be started.",
+    "  if (process.env.STUB_VANISH_AFTER_INSTALL === '1' && existsSync(installed)) unlinkSync(__filename);",
+    "}",
+    "if (a[0] === 'gateway' && process.env.STUB_RESTART_SIGNAL) {",
+    "  // Fault: the restart is ended by a signal. Stay alive until it lands.",
+    "  setInterval(() => {}, 1000);",
+    "  process.kill(process.pid, process.env.STUB_RESTART_SIGNAL);",
+    "} else {",
+    "  process.exit(a[0] === 'gateway' && process.env.STUB_RESTART_EXIT ? Number(process.env.STUB_RESTART_EXIT) : 0);",
+    "}",
+    "",
+  ].join("\n"));
   chmodSync(openclaw, 0o755);
   const npm = join(bin, "npm");
   writeFileSync(npm, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nappendFileSync(process.env.CALL_LOG, JSON.stringify(['npm', ...process.argv.slice(2)]) + '\\n');\nconsole.log('2.4.1');\n`);
   chmodSync(npm, 0o755);
+  // The two scheduler commands the heal module can run. Inert: they only record.
+  for (const name of ["launchctl", "systemctl"]) {
+    const stub = join(bin, name);
+    writeFileSync(stub, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nappendFileSync(process.env.CALL_LOG, JSON.stringify([${JSON.stringify(name)}, ...process.argv.slice(2)]) + '\\n');\nprocess.exit(0);\n`);
+    chmodSync(stub, 0o755);
+  }
   // Makes the child see a terminal on stdin while the test still drives it
   // through a pipe: the only way to answer a prompt without a real terminal.
   const ttyStub = join(dir, "tty-stub.mjs");
   writeFileSync(ttyStub, "Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });\n");
   return {
     cli: join(app, "scripts", "cli.mjs"),
+    // A literal environment: nothing from the test runner's own environment
+    // reaches a child, and PATH holds the stubs only.
     env: { PATH: bin, HOME: home, CALL_LOG: log },
     log,
     ttyStub,
+    home,
+    dir,
   };
 }
 
@@ -65,15 +107,17 @@ function calls(fx: Fixture): string[][] {
 }
 const restarts = (fx: Fixture) => calls(fx).filter((a) => a[0] === "gateway");
 const installs = (fx: Fixture) => calls(fx).filter((a) => a[0] === "plugins" && a[1] === "install");
+const schedulerCalls = (fx: Fixture) => calls(fx).filter((a) => a[0] === "launchctl" || a[0] === "systemctl");
+const doctorRuns = (fx: Fixture) => calls(fx).filter((a) => a[0] === "doctor");
 
-function runUnattended(fx: Fixture, args: string[], input = "") {
-  return spawnSync(process.execPath, [fx.cli, ...args], { encoding: "utf8", env: fx.env, input, timeout: 30000 });
+function runUnattended(fx: Fixture, args: string[], input = "", faults: Record<string, string> = {}) {
+  return spawnSync(process.execPath, [fx.cli, ...args], { encoding: "utf8", env: { ...fx.env, ...faults }, input, timeout: 30000 });
 }
 
 /** Runs the CLI as if on a terminal, typing each answer when its prompt appears. */
-function runInteractive(fx: Fixture, args: string[], answers: Array<[prompt: string, answer: string]>) {
+function runInteractive(fx: Fixture, args: string[], answers: Array<[prompt: string, answer: string]>, faults: Record<string, string> = {}) {
   return new Promise<{ status: number | null; stdout: string; stderr: string; unanswered: number }>((done, fail) => {
-    const child = spawn(process.execPath, ["--import", pathToFileURL(fx.ttyStub).href, fx.cli, ...args], { env: fx.env, stdio: "pipe" });
+    const child = spawn(process.execPath, ["--import", pathToFileURL(fx.ttyStub).href, fx.cli, ...args], { env: { ...fx.env, ...faults }, stdio: "pipe" });
     const pending = [...answers];
     let stdout = "";
     let stderr = "";
@@ -130,7 +174,8 @@ describe("update without a terminal (#233)", () => {
   test("the closing line does not claim the new version is running", () => {
     const fx = fixture();
     const { stdout } = runUnattended(fx, ["update"]);
-    expect(stdout).toMatch(/done — v2\.4\.0 installed; it loads on the next gateway restart/);
+    expect(stdout).toMatch(/done — v2\.4\.1 installed; it loads on the next gateway restart/);
+    expect(stdout).not.toMatch(/v2\.4\.0 (is )?installed/);
     expect(stdout).not.toMatch(/now on v/);
   }, 30000);
 });
@@ -155,7 +200,8 @@ describe("update on a terminal keeps the explicit choice (#233)", () => {
     const order = calls(fx).filter((a) => a[0] === "gateway" || a[1] === "install").map((a) => a.slice(0, 2));
     expect(order).toEqual([["plugins", "install"], ["gateway", "restart"]]);
     expect(result.stdout).not.toMatch(/deferred/);
-    expect(result.stdout).toMatch(/done — now on v2\.4\.0/);
+    expect(result.stdout).toMatch(/done — now on v2\.4\.1/);
+    expect(result.stdout).not.toMatch(/now on v2\.4\.0/);
   }, 30000);
 
   test("'n' leaves the gateway running and says when the version loads", async () => {
@@ -176,6 +222,199 @@ describe("update on a terminal keeps the explicit choice (#233)", () => {
     expect(installs(fx)).toEqual([]);
     expect(restarts(fx)).toEqual([]);
     expect(result.stdout).not.toContain(RESTART_PROMPT);
+  }, 30000);
+});
+
+// A watchdog unit that needs repair, one per scheduler: each still points at an
+// install path that no longer exists. The heal module scans both unit
+// directories under HOME whatever the host platform is, so the launchd branch
+// and the systemd branch both run here, against the stub commands.
+type StaleUnits = { plist: string; service: string; launcher: string; gone: string; before: { plist: string; service: string } };
+
+function staleUnits(fx: Fixture): StaleUnits {
+  const gone = join(fx.dir, "old-install", "scripts", "eviction-watchdog.mjs");
+  const agents = join(fx.home, "Library", "LaunchAgents");
+  const systemd = join(fx.home, ".config", "systemd", "user");
+  mkdirSync(agents, { recursive: true });
+  mkdirSync(systemd, { recursive: true });
+  const plist = join(agents, "com.multi-clawd.eviction-watchdog.plist");
+  const service = join(systemd, "multi-clawd-eviction-watchdog.service");
+  const before = {
+    plist: `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0">\n<dict>\n  <key>Label</key>\n  <string>com.multi-clawd.eviction-watchdog</string>\n  <key>ProgramArguments</key>\n  <array>\n    <string>${process.execPath}</string>\n    <string>${gone}</string>\n  </array>\n  <key>StartInterval</key>\n  <integer>300</integer>\n  <key>RunAtLoad</key>\n  <true/>\n</dict>\n</plist>\n`,
+    service: `[Unit]\nDescription=multi-clawd eviction watchdog\n\n[Service]\nType=oneshot\nExecStart=${process.execPath} ${gone}\n`,
+  };
+  writeFileSync(plist, before.plist);
+  writeFileSync(service, before.service);
+  return { plist, service, gone, before, launcher: join(fx.home, ".openclaw", "state", "multi-clawd", "watchdog-launcher.mjs") };
+}
+
+/** Nothing was loaded, reloaded, enabled or started, and nothing on disk moved. */
+function expectUnitsUntouched(fx: Fixture, units: StaleUnits, stdout: string) {
+  expect(schedulerCalls(fx)).toEqual([]);
+  expect(readFileSync(units.plist, "utf8")).toBe(units.before.plist);
+  expect(readFileSync(units.service, "utf8")).toBe(units.before.service);
+  expect(readdirSync(dirname(units.plist))).toEqual(["com.multi-clawd.eviction-watchdog.plist"]);
+  expect(readdirSync(dirname(units.service))).toEqual(["multi-clawd-eviction-watchdog.service"]);
+  expect(existsSync(units.launcher)).toBe(false);
+  // Proof that the real heal branch ran and saw both units, rather than the
+  // import failing quietly: it names each unit it left alone.
+  expect(stdout).toContain("watchdog unit com.multi-clawd.eviction-watchdog.plist needs repair — left unchanged");
+  expect(stdout).toContain("watchdog unit multi-clawd-eviction-watchdog.service needs repair — left unchanged");
+  expect(stdout).toContain("`multi-clawd setup` from a terminal");
+}
+
+describe("update repairs a watchdog unit only after a typed yes to the restart (#233)", () => {
+  test("without a terminal: no scheduler command, no restart, units left as they are", () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = runUnattended(fx, ["update"]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(installs(fx)).toHaveLength(1);
+    expect(restarts(fx)).toEqual([]);
+    expectUnitsUntouched(fx, units, result.stdout);
+    expect(doctorRuns(fx)).toHaveLength(1);
+  }, 30000);
+
+  test("without a terminal, a piped 'y' changes none of that", () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = runUnattended(fx, ["update"], "y\ny\ny\n");
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(restarts(fx)).toEqual([]);
+    expectUnitsUntouched(fx, units, result.stdout);
+  }, 30000);
+
+  test("on a terminal, 'n' to the restart: no scheduler command, no restart", async () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, "n"]]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.unanswered).toBe(0);
+    expect(installs(fx)).toHaveLength(1);
+    expect(restarts(fx)).toEqual([]);
+    expectUnitsUntouched(fx, units, result.stdout);
+  }, 30000);
+
+  test("on a terminal, a blank answer to the restart is 'no'", async () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, ""]]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.unanswered).toBe(0);
+    expect(result.stdout).toContain(`${RESTART_PROMPT} (briefly interrupts running turns) [y/N]`);
+    expect(installs(fx)).toHaveLength(1);
+    expect(restarts(fx)).toEqual([]);
+    expectUnitsUntouched(fx, units, result.stdout);
+    expect(result.stdout).toMatch(/the new version loads on the next gateway restart/);
+    expect(result.stdout).toMatch(/done — v2\.4\.1 installed; it loads on the next gateway restart/);
+  }, 30000);
+
+  test("on a terminal, a typed 'y': restart first, then both units are repaired and reloaded", async () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, "y"]]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.unanswered).toBe(0);
+    const order = calls(fx).filter((a) => a[0] === "gateway" || a[0] === "launchctl" || a[0] === "systemctl");
+    expect(order).toEqual([
+      ["gateway", "restart"],
+      ["launchctl", "unload", units.plist],
+      ["launchctl", "load", units.plist],
+      ["systemctl", "--user", "daemon-reload"],
+    ]);
+    expect(readFileSync(units.plist, "utf8")).toBe(units.before.plist.split(units.gone).join(units.launcher));
+    expect(readFileSync(units.service, "utf8")).toBe(units.before.service.split(units.gone).join(units.launcher));
+    expect(existsSync(units.launcher)).toBe(true);
+    expect(result.stdout).not.toMatch(/needs repair/);
+    expect(result.stdout).toMatch(/done — now on v2\.4\.1/);
+  }, 30000);
+});
+
+describe("update: an accepted restart that fails is a failure (#233)", () => {
+  const accept: Array<[string, string]> = [["Update now?", "y"], [RESTART_PROMPT, "y"]];
+
+  test("non-zero exit from the restart: exit 1 after the doctor, with its own message", async () => {
+    const fx = fixture();
+    const result = await runInteractive(fx, ["update"], accept, { STUB_RESTART_EXIT: "7" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(restarts(fx)).toEqual([["gateway", "restart"]]);
+    expect(doctorRuns(fx)).toHaveLength(1);
+    expect(result.stderr).toContain("v2.4.1 is installed but not loaded — the gateway restart failed (exit 7)");
+    expect(result.stderr).toMatch(/may be down or still running the old version/);
+    expect(result.stdout).not.toMatch(/done —/);
+    expect(result.stdout).not.toMatch(/now on v/);
+  }, 30000);
+
+  test("restart ended by a signal: exit 1", async () => {
+    const fx = fixture();
+    const result = await runInteractive(fx, ["update"], accept, { STUB_RESTART_SIGNAL: "SIGTERM" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(result.stderr).toContain("the gateway restart failed (ended by SIGTERM)");
+    expect(result.stdout).not.toMatch(/done —/);
+  }, 30000);
+
+  test("restart command cannot be started: exit 1", async () => {
+    const fx = fixture();
+    const result = await runInteractive(fx, ["update"], accept, { STUB_VANISH_AFTER_INSTALL: "1" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(restarts(fx)).toEqual([]);
+    expect(result.stderr).toContain("the gateway restart failed (could not be started: ENOENT)");
+    expect(result.stdout).not.toMatch(/done —/);
+  }, 30000);
+
+  test("failed restart and failed doctor: the doctor's exit code, and both are reported", async () => {
+    const fx = fixture({ doctorExit: 3 });
+    const result = await runInteractive(fx, ["update"], accept, { STUB_RESTART_EXIT: "7" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3);
+    expect(result.stdout).toMatch(/doctor found problems/);
+    expect(result.stderr).toContain("the gateway restart failed (exit 7)");
+    expect(result.stdout).not.toMatch(/done —/);
+  }, 30000);
+
+  test("a failed doctor alone still exits with the doctor's code, restart deferred", () => {
+    const fx = fixture({ doctorExit: 3 });
+    const result = runUnattended(fx, ["update"]);
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(3);
+    expect(restarts(fx)).toEqual([]);
+    expect(result.stdout).toMatch(/doctor found problems/);
+    expect(result.stderr).not.toMatch(/restart failed/);
+    expect(result.stdout).not.toMatch(/done —/);
+  }, 30000);
+
+  test("a declined restart is not a failure: exit 0", async () => {
+    const fx = fixture();
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, "n"]], { STUB_RESTART_EXIT: "7" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(restarts(fx)).toEqual([]);
+    expect(result.stderr).not.toMatch(/restart failed/);
+  }, 30000);
+});
+
+describe("update names one version only (#233)", () => {
+  test("install record does not show the requested version: exit 1, no 'installed' claim, nothing else runs", () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = runUnattended(fx, ["update"], "", { STUB_INSTALL_RECORD: "off" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(installs(fx)).toHaveLength(1);
+    expect(result.stderr).toContain("install not confirmed — requested v2.4.1, but the install record shows v2.4.0");
+    expect(`${result.stdout}${result.stderr}`).not.toMatch(/v2\.4\.[01] (is )?installed/);
+    expect(result.stdout).not.toMatch(/done —/);
+    expect(result.stdout).not.toMatch(/deferred/);
+    expect(restarts(fx)).toEqual([]);
+    expect(schedulerCalls(fx)).toEqual([]);
+    expect(doctorRuns(fx)).toEqual([]);
+    expect(readFileSync(units.plist, "utf8")).toBe(units.before.plist);
+    expect(readFileSync(units.service, "utf8")).toBe(units.before.service);
+  }, 30000);
+
+  test("the same on a terminal: the restart question is never asked", async () => {
+    const fx = fixture();
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"]], { STUB_INSTALL_RECORD: "off" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(result.stdout).not.toContain(RESTART_PROMPT);
+    expect(restarts(fx)).toEqual([]);
+    expect(result.stderr).toContain("install not confirmed");
   }, 30000);
 });
 

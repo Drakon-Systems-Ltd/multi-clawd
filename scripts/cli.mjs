@@ -652,35 +652,70 @@ async function update() {
     console.error("  Never switch to npm after an archive-verification, integrity, security, policy or trust failure, or after an interruption.");
     process.exit(result.status && result.status > 0 ? result.status : 1);
   }
+  // The install command exiting 0 does not say which version is on disk, so the
+  // install record is read back before anything below names a version. From
+  // here on the run names one version only: the one it asked for.
+  const updatedSource = trackedInstallRecord(uc);
+  const recordedVersion = installedVersion(updatedSource?.installPath) ?? updatedSource?.version;
+  if (recordedVersion !== targetVersion) {
+    console.error(
+      `\n  ❌ install not confirmed — requested v${targetVersion}, but the install record ${recordedVersion ? `shows v${recordedVersion}` : "could not be read"}.`,
+    );
+    console.error("    The gateway was not restarted and the watchdog was left as it is.");
+    console.error("    Run `multi-clawd doctor` to check the install.");
+    process.exit(1);
+  }
   // A restart interrupts every running turn, so it needs a person's explicit
   // answer (#233). Without a terminal there is nobody to give one — and the
   // caller may itself be a turn running on this gateway — so the restart is
-  // deferred, never defaulted to yes. Input piped to stdin is not an answer.
-  let restarted = false;
+  // deferred, never defaulted to yes. Input piped to stdin is not an answer,
+  // and on a terminal a blank line is "no": only a typed yes restarts.
+  let restartAccepted = false;
+  let restartFailure;
   if (!process.stdin.isTTY) {
     console.log("\n  ⏸ gateway restart deferred — this run has no terminal, and a restart interrupts running turns");
     console.log("    (including an assistant or script that started this update).");
     console.log(`    v${targetVersion} is installed but not loaded. When no turns are in flight, run`);
     console.log("    `openclaw gateway restart` yourself from a terminal.");
-  } else if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)")) {
+  } else if (await askYes("\n  Restart the gateway to load it? (briefly interrupts running turns)", false)) {
+    restartAccepted = true;
     const r = spawnSync("openclaw", ["gateway", "restart"], { stdio: "inherit" });
-    restarted = r.status === 0;
-    if (!restarted) console.log("  ⚠ restart failed — run `openclaw gateway restart` yourself.");
+    if (r.error) restartFailure = `could not be started: ${r.error.code ?? r.error.message}`;
+    else if (r.signal) restartFailure = `ended by ${r.signal}`;
+    else if (r.status !== 0) restartFailure = `exit ${r.status}`;
+    if (restartFailure) console.log(`  ⚠ gateway restart failed (${restartFailure}) — continuing with the remaining checks.`);
   } else {
     console.log("  ⏳ remember: the new version loads on the next gateway restart.");
   }
-  await healWatchdogUnit();
+  // Repairing a watchdog unit reloads it, and a reloaded watchdog can restart
+  // the gateway on its own: launchd runs a loaded unit at once (RunAtLoad), and
+  // a watchdog run restarts the gateway when an eviction is pending and it sees
+  // no turn in flight. That is only acceptable in a run where a person typed
+  // yes to the restart just above. In every other run (no terminal, declined,
+  // blank answer) a unit that needs repair is reported and left exactly as it
+  // is: no file written, no scheduler command (#233).
+  await healWatchdogUnit({ repair: restartAccepted });
   await offerDirectSync();
   await offerCliSelfUpdate(uc);
   console.log(`\n${BOLD}  health check${RESET}`);
   const doc = spawnSync(process.execPath, [join(__dirname, "doctor.mjs")], { stdio: "inherit" });
+  // An accepted restart that failed is a failed activation, not a deferral: the
+  // command exits non-zero so a caller can tell the two apart.
+  const reportRestartFailure = () => {
+    console.error(`\n  ❌ v${targetVersion} is installed but not loaded — the gateway restart failed (${restartFailure}).`);
+    console.error("    The gateway may be down or still running the old version. Check it, then run");
+    console.error("    `openclaw gateway restart` yourself from a terminal.");
+  };
   if (doc.status !== 0) {
     console.log(`\n  ⚠ doctor found problems — if it flagged the watchdog, run ${BOLD}npx ${PKG} setup${RESET} to repair it.`);
+    if (restartFailure) reportRestartFailure();
     process.exit(doc.status ?? 1);
   }
-  const updatedSource = trackedInstallRecord(uc);
-  const nowVersion = installedVersion(updatedSource?.installPath) ?? updatedSource?.version ?? "?";
-  console.log(restarted ? `\n  ✅ done — now on v${nowVersion}` : `\n  ✅ done — v${nowVersion} installed; it loads on the next gateway restart`);
+  if (restartFailure) {
+    reportRestartFailure();
+    process.exit(1);
+  }
+  console.log(restartAccepted ? `\n  ✅ done — now on v${targetVersion}` : `\n  ✅ done — v${targetVersion} installed; it loads on the next gateway restart`);
 }
 
 /**
@@ -745,11 +780,11 @@ async function offerCliSelfUpdate(uc) {
  * Self-heal the scheduled watchdog after an update: see _watchdog-heal.mjs.
  * Never fatal.
  */
-async function healWatchdogUnit() {
+async function healWatchdogUnit({ repair }) {
   try {
     const wds = await import(resolve(__dirname, "..", "dist", "watchdog-schedule.js"));
     const { healWatchdogUnits } = await import("./_watchdog-heal.mjs");
-    healWatchdogUnits(wds);
+    healWatchdogUnits(wds, { repair });
   } catch {
     /* healing is best-effort; doctor still reports the truth */
   }

@@ -20,9 +20,10 @@ import { openclawInstanceEnv, WATCHDOG_LAUNCHER } from "./_shared.mjs";
 
 /**
  * @param wds the built watchdog-schedule module (dist/watchdog-schedule.js)
+ * @param opts.repair false = a unit that needs repair is reported and left as it is: nothing written, nothing loaded (#233). Default true.
  * @returns the unit files that were changed
  */
-export function healWatchdogUnits(wds, { log = console.log } = {}) {
+export function healWatchdogUnits(wds, { log = console.log, repair = true } = {}) {
   const changed = [];
   const env = openclawInstanceEnv();
   const pins = Object.keys(env).sort();
@@ -68,6 +69,12 @@ export function healWatchdogUnits(wds, { log = console.log } = {}) {
         // A path or pinned value that cannot be written into a unit file: leave
         // this unit alone; doctor reports it.
         log(`  ⚠ watchdog unit ${f} left unchanged — ${err?.message ?? err}`);
+        continue;
+      }
+      if (plan.action !== "keep" && !repair) {
+        log(`  ⏸ watchdog unit ${f} needs repair — left unchanged.`);
+        log("    Repairing it reloads the watchdog, which can restart the gateway. To repair it, run");
+        log("    `multi-clawd setup` from a terminal.");
         continue;
       }
       refreshLauncher();
