@@ -722,12 +722,18 @@ async function update() {
   // here, before the registry is asked and before anything is changed.
   const before = installState(uc, { discover: true });
   const changedNothing = "`update` has changed nothing: no install, no gateway restart, no watchdog change.";
+  // The ClawHub install an operator can run by hand. `update` does not run it
+  // in these states. X.Y.Z is a placeholder that is safe to paste into a shell.
+  const byHand = (why) => {
+    console.error(`    ${why}, run this by hand (replace X.Y.Z with the exact version you want):`);
+    console.error(`      openclaw ${uc.clawhubInstallArgs(PKG, "X.Y.Z").join(" ")}`);
+  };
   if (before.state === "untracked") {
-    console.error(`  ❌ a plugin directory was found at ${before.dir}, but OpenClaw holds no install record for it.`);
+    console.error(`  ❌ a plugin directory was found at ${before.dir}, but OpenClaw returned no install record for it.`);
     console.error("    The install is unverified: a directory found on disk does not say what OpenClaw loads.");
     console.error(`    ${changedNothing}`);
-    console.error("    Run `multi-clawd doctor` to check the install. To replace it with a tracked install, run by hand:");
-    console.error(`      openclaw ${uc.clawhubInstallArgs(PKG, "<version>").join(" ")}`);
+    console.error("    Run `multi-clawd doctor` to check the install.");
+    byHand("To replace it with a tracked install");
     process.exit(1);
   }
   const source = before.record;
@@ -736,12 +742,14 @@ async function update() {
     console.error(`  ❌ this plugin is tracked as a \`${source.source}\` install (${tracked}).`);
     console.error("    `update` only manages ClawHub installs.");
     console.error(`    ${changedNothing}`);
+    byHand("To move it to a ClawHub install yourself");
     process.exit(1);
   }
   if (before.state === "unreadable") {
     console.error(`  ❌ the install record points at ${source.installPath}, and that path cannot be read (no package version found there).`);
     console.error(`    ${changedNothing}`);
     console.error("    Run `multi-clawd doctor` to check the install.");
+    byHand("To reinstall it");
     process.exit(1);
   }
   const installed = before.version;

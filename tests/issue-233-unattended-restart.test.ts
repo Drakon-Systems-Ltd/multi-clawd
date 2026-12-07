@@ -685,10 +685,12 @@ describe("update accepts an install only from its record, before the install too
   /** Exit 1 with nothing changed: no "up to date", no install question, no install, no restart, no watchdog step, no doctor. */
   function expectUnverified(fx: Fixture, result: { status: number | null; stdout: string; stderr: string }, dir: string) {
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
-    expect(result.stderr).toContain(`a plugin directory was found at ${dir}, but OpenClaw holds no install record for it`);
+    expect(result.stderr).toContain(`a plugin directory was found at ${dir}, but OpenClaw returned no install record for it`);
     expect(result.stderr).toContain("The install is unverified");
     expect(result.stderr).toContain("`multi-clawd doctor`");
-    expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@<version> --force`);
+    // The by-hand command uses a placeholder a shell can take: no `<` or `>`.
+    expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
+    expect(result.stderr).not.toMatch(/[<>]/);
     expect(result.stderr).not.toMatch(/npm:/);
     expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
     expect(result.stdout).not.toMatch(/now\?/);
@@ -781,6 +783,7 @@ describe("update accepts an install only from its record, before the install too
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
     expect(result.stderr).toContain(`the install record points at ${missing}, and that path cannot be read`);
     expect(result.stderr).toContain("`multi-clawd doctor`");
+    expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
     expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
     expect(installs(fx)).toEqual([]);
     expect(restarts(fx)).toEqual([]);
@@ -799,6 +802,7 @@ describe("update accepts an install only from its record, before the install too
       expect(result.stderr).toContain(`this plugin is tracked as a \`${source}\` install (v${version})`);
       expect(result.stderr).toContain("`update` only manages ClawHub installs");
       expect(result.stderr).toContain("`update` has changed nothing");
+      expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
       expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
       expect(result.stdout).not.toMatch(/now\?/);
     }
