@@ -299,6 +299,35 @@ function askOnUpdate(question, { dflt = true, explicit = false } = {}) {
 }
 
 /**
+ * Reads and discards whatever is waiting on a terminal's stdin, for at most
+ * 100 ms. Resolves "waiting" when anything was there, "cancel" when Ctrl-C
+ * arrived in the window (so the cancel row holds before the question exists),
+ * else "clear". A key pressed in the instant after the question is printed
+ * cannot be told from an answer, and a line typed without Enter stays in the
+ * terminal's line buffer until it is ended.
+ */
+function discardPendingInput(windowMs = 100) {
+  return new Promise((done) => {
+    let outcome = "clear";
+    const onData = () => {
+      if (outcome === "clear") outcome = "waiting";
+    };
+    const onInterrupt = () => {
+      outcome = "cancel";
+    };
+    process.stdin.on("data", onData);
+    process.once("SIGINT", onInterrupt);
+    process.stdin.resume();
+    setTimeout(() => {
+      process.stdin.removeListener("data", onData);
+      process.removeListener("SIGINT", onInterrupt);
+      process.stdin.pause();
+      done(outcome);
+    }, windowMs);
+  });
+}
+
+/**
  * The one acceptance rule for the plugin's install record (#233), used before
  * the install and again at read-back, so a state that fails read-back can never
  * be reported as current on the next run.
@@ -308,6 +337,9 @@ function askOnUpdate(question, { dflt = true, explicit = false } = {}) {
  *   empty `installPath` counts as absent. Directory discovery is not consulted.
  * - `unreadable`: the record names an `installPath` and no version can be read
  *   there. The record's `version` is not used as a fallback.
+ * - `invalid`: a version was read (from the `installPath` package file, or the
+ *   record's own `version` when it has no `installPath`) and it is not a valid
+ *   version. Never reported as current, never installed over.
  * - `untracked`: no record, but directory discovery found a plugin directory.
  *   Only reported when `discover` is set (before the install); a directory
  *   found by discovery confirms nothing about an install.
@@ -323,12 +355,16 @@ function installState(uc, { discover }) {
     const dir = discover ? resolveInstallDir() : undefined;
     return dir ? { state: "untracked", dir } : { state: "none" };
   }
+  // One validity rule for every version this function returns: it counts only
+  // if `exactTargetVersion` returns it, the same rule that gates the install
+  // target. A version that is present and fails it is "invalid", never current.
+  const valid = (version) => uc.exactTargetVersion(version) === version;
   if (record.installPath) {
     const version = installedVersion(record.installPath);
-    return typeof version === "string" && version
-      ? { state: "tracked", record, version }
-      : { state: "unreadable", record };
+    if (typeof version !== "string" || !version) return { state: "unreadable", record };
+    return valid(version) ? { state: "tracked", record, version } : { state: "invalid", record, version };
   }
+  if (record.version && !valid(record.version)) return { state: "invalid", record, version: record.version };
   return { state: "tracked", record, version: record.version };
 }
 
@@ -722,34 +758,31 @@ async function update() {
   // here, before the registry is asked and before anything is changed.
   const before = installState(uc, { discover: true });
   const changedNothing = "`update` has changed nothing: no install, no gateway restart, no watchdog change.";
-  // The ClawHub install an operator can run by hand. `update` does not run it
-  // in these states. X.Y.Z is a placeholder that is safe to paste into a shell.
-  const byHand = (why) => {
-    console.error(`    ${why}, run this by hand (replace X.Y.Z with the exact version you want):`);
-    console.error(`      openclaw ${uc.clawhubInstallArgs(PKG, "X.Y.Z").join(" ")}`);
-  };
   if (before.state === "untracked") {
     console.error(`  ❌ a plugin directory was found at ${before.dir}, but OpenClaw returned no install record for it.`);
     console.error("    The install is unverified: a directory found on disk does not say what OpenClaw loads.");
     console.error(`    ${changedNothing}`);
     console.error("    Run `multi-clawd doctor` to check the install.");
-    byHand("To replace it with a tracked install");
     process.exit(1);
   }
   const source = before.record;
   if (source && source.source !== "clawhub" && source.source !== "npm") {
-    const tracked = before.state === "tracked" && before.version ? `v${before.version}` : "version not readable";
+    const tracked = (before.state === "tracked" || before.state === "invalid") && before.version ? `v${before.version}` : "version not readable";
     console.error(`  ❌ this plugin is tracked as a \`${source.source}\` install (${tracked}).`);
     console.error("    `update` only manages ClawHub installs.");
     console.error(`    ${changedNothing}`);
-    byHand("To move it to a ClawHub install yourself");
     process.exit(1);
   }
   if (before.state === "unreadable") {
     console.error(`  ❌ the install record points at ${source.installPath}, and that path cannot be read (no package version found there).`);
     console.error(`    ${changedNothing}`);
     console.error("    Run `multi-clawd doctor` to check the install.");
-    byHand("To reinstall it");
+    process.exit(1);
+  }
+  if (before.state === "invalid") {
+    console.error(`  ❌ the install record names a version that is not a valid version: ${before.version}`);
+    console.error(`    ${changedNothing}`);
+    console.error("    Run `multi-clawd doctor` to check the install.");
     process.exit(1);
   }
   const installed = before.version;
@@ -811,6 +844,8 @@ async function update() {
     notConfirmed = `requested v${targetVersion}, but the install record could not be read: OpenClaw returned no record for the plugin after the install`;
   } else if (after.state === "unreadable") {
     notConfirmed = `requested v${targetVersion}, but the install record points at ${after.record.installPath}, and that path cannot be read`;
+  } else if (after.state === "invalid") {
+    notConfirmed = `requested v${targetVersion}, but the install record names a version that is not a valid version: ${after.version}`;
   } else if (after.version !== targetVersion) {
     notConfirmed = `requested v${targetVersion}, but the install record ${after.version ? `shows v${after.version}` : "names no version that could be read"}`;
   } else if (after.record.source !== "clawhub") {
@@ -836,7 +871,13 @@ async function update() {
     console.log(`    v${targetVersion} is installed but not loaded. When no turns are in flight, run`);
     console.log("    `openclaw gateway restart` yourself from a terminal.");
   } else {
-    const restartAnswer = await askOnUpdate("\n  Restart the gateway to load it? (briefly interrupts running turns)", { explicit: true });
+    // Input that reached stdin before the question is printed (keys typed while
+    // the install ran) is never an answer. If any was waiting it is thrown away
+    // and the question is not asked in this run.
+    const early = await discardPendingInput();
+    const restartAnswer = early === "cancel" ? "cancel" : early === "waiting"
+      ? "early-input"
+      : await askOnUpdate("\n  Restart the gateway to load it? (briefly interrupts running turns)", { explicit: true });
     if (restartAnswer === "cancel") {
       // A cancel stops the run here: no watchdog step, no doctor, no child
       // process after the question.
@@ -853,6 +894,7 @@ async function update() {
     } else {
       // End of input is a plain "no": the run finishes on the declined path.
       if (restartAnswer === "eof") console.log("\n  ⏸ no answer received (input ended) — the gateway was not restarted.");
+      if (restartAnswer === "early-input") console.log("\n  ⏸ input was already waiting before the question, so it was not taken as an answer — the gateway was not restarted.");
       console.log("  ⏳ remember: the new version loads on the next gateway restart.");
     }
   }

@@ -111,6 +111,8 @@ function fixture({ doctorExit = 0, recordSource = "clawhub", pluginVersion = "2.
     "appendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');",
     "if (a[0] === 'plugins' && a[1] === 'install') {",
     "  writeFileSync(installed, '');",
+    "  // Fault: a slow install, so a test can type while it is still running.",
+    "  if (process.env.STUB_INSTALL_SLEEP_MS) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Number(process.env.STUB_INSTALL_SLEEP_MS));",
     "  if (process.env.STUB_INSTALL_RECORD !== 'off') writeFileSync(manifest, JSON.stringify({ version: a[2].slice(a[2].lastIndexOf('@') + 1) }));",
     "}",
     "if (a[0] === 'plugins' && a[1] === 'inspect') {",
@@ -121,7 +123,10 @@ function fixture({ doctorExit = 0, recordSource = "clawhub", pluginVersion = "2.
     "  try { version = JSON.parse(readFileSync(manifest, 'utf8')).version; } catch {}",
     "  // Fault: once the install has run, OpenClaw holds no record for the plugin.",
     `  const none = (process.env.STUB_RECORD_LOST === '1' && ran) || (${JSON.stringify(extra.recordBefore === "none")} && !ran);`,
-    `  console.log(JSON.stringify({ install: none ? null : { ...${record}, version } }));`,
+    `  const rec = { ...${record}, version };`,
+    "  // Fault: after the install the record points at a path that cannot be read.",
+    "  if (process.env.STUB_INSTALLPATH_AFTER && ran) rec.installPath = process.env.STUB_INSTALLPATH_AFTER;",
+    "  console.log(JSON.stringify({ install: none ? null : rec }));",
     "  // Fault: the command disappears after the install was read back, so the restart cannot be started.",
     "  if (process.env.STUB_VANISH_AFTER_INSTALL === '1' && ran) unlinkSync(__filename);",
     "  // Fault: the command disappears before the install, so the install cannot be started.",
@@ -145,7 +150,7 @@ function fixture({ doctorExit = 0, recordSource = "clawhub", pluginVersion = "2.
   // record. STUB_TIMERS is what the timer listing prints, for the real doctor.
   for (const name of ["launchctl", "systemctl"]) {
     const stub = join(bin, name);
-    writeFileSync(stub, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nappendFileSync(process.env.CALL_LOG, JSON.stringify([${JSON.stringify(name)}, ...process.argv.slice(2)]) + '\\n');\nif (process.env.STUB_TIMERS && process.argv.includes('list-timers')) console.log(process.env.STUB_TIMERS);\nprocess.exit(0);\n`);
+    writeFileSync(stub, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nappendFileSync(process.env.CALL_LOG, JSON.stringify([${JSON.stringify(name)}, ...process.argv.slice(2)]) + '\\n');\nif (process.env.STUB_TIMERS && process.argv.includes('list-timers')) console.log(process.env.STUB_TIMERS);\n// Fault: the scheduler command fails.\nprocess.exit(process.env.STUB_SCHEDULER_FAIL === '1' ? 1 : 0);\n`);
     chmodSync(stub, 0o755);
   }
   // The real doctor checks that a `claude` command answers. Inert.
@@ -679,6 +684,12 @@ function discoverablePlugin(fx: Fixture, version: string): string {
   return dir;
 }
 
+/** A refusal names no install command and does not suggest replacing or forcing. */
+function expectNoInstallCommand(stderr: string) {
+  expect(stderr).not.toMatch(/plugins install/);
+  expect(stderr).not.toMatch(/--force/);
+}
+
 const noRegistryLookups = (fx: Fixture) => calls(fx).filter((a) => a[0] === "npm");
 
 describe("update accepts an install only from its record, before the install too (#233)", () => {
@@ -688,10 +699,8 @@ describe("update accepts an install only from its record, before the install too
     expect(result.stderr).toContain(`a plugin directory was found at ${dir}, but OpenClaw returned no install record for it`);
     expect(result.stderr).toContain("The install is unverified");
     expect(result.stderr).toContain("`multi-clawd doctor`");
-    // The by-hand command uses a placeholder a shell can take: no `<` or `>`.
-    expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
-    expect(result.stderr).not.toMatch(/[<>]/);
-    expect(result.stderr).not.toMatch(/npm:/);
+    // A refusal prints no install command of any kind.
+    expectNoInstallCommand(result.stderr);
     expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
     expect(result.stdout).not.toMatch(/now\?/);
     expect(installs(fx)).toEqual([]);
@@ -783,12 +792,33 @@ describe("update accepts an install only from its record, before the install too
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
     expect(result.stderr).toContain(`the install record points at ${missing}, and that path cannot be read`);
     expect(result.stderr).toContain("`multi-clawd doctor`");
-    expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
+    expectNoInstallCommand(result.stderr);
     expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
     expect(installs(fx)).toEqual([]);
     expect(restarts(fx)).toEqual([]);
     expect(doctorRuns(fx)).toEqual([]);
   }, 30000);
+
+  test.each([
+    ["the record's own version, with no installPath", { installPath: null as string | null }],
+    ["the installPath package file", {}],
+  ])("a version that is not a valid version in %s: exit 1 on two runs, never up to date, nothing asked or run", (_label, options) => {
+    const fx = fixture({ ...options, pluginVersion: "999.invalid" });
+    for (const run of [1, 2]) {
+      const result = runUnattended(fx, ["update"]);
+      expect(result.status, `run ${run}\n${result.stdout}\n${result.stderr}`).toBe(1);
+      expect(result.stderr).toContain("names a version that is not a valid version: 999.invalid");
+      expect(result.stderr).toContain("`update` has changed nothing");
+      expectNoInstallCommand(result.stderr);
+      expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
+      expect(result.stdout).not.toMatch(/now\?/);
+    }
+    expect(installs(fx)).toEqual([]);
+    expect(restarts(fx)).toEqual([]);
+    expect(schedulerCalls(fx)).toEqual([]);
+    expect(doctorRuns(fx)).toEqual([]);
+    expect(noRegistryLookups(fx)).toEqual([]);
+  }, 60000);
 
   test.each([
     ["path", "2.4.1"],
@@ -802,7 +832,8 @@ describe("update accepts an install only from its record, before the install too
       expect(result.stderr).toContain(`this plugin is tracked as a \`${source}\` install (v${version})`);
       expect(result.stderr).toContain("`update` only manages ClawHub installs");
       expect(result.stderr).toContain("`update` has changed nothing");
-      expect(result.stderr).toContain(`openclaw plugins install clawhub:${PKG}@X.Y.Z --force`);
+      expectNoInstallCommand(result.stderr);
+      expect(result.stderr).not.toContain("multi-clawd doctor");
       expect(`${result.stdout}${result.stderr}`).not.toMatch(/up to date/);
       expect(result.stdout).not.toMatch(/now\?/);
     }
@@ -894,6 +925,30 @@ describe("a second update run after an install that was not confirmed (#233)", (
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     expect(installs(fx)).toHaveLength(1);
     expect(result.stdout).toMatch(/done — v2\.4\.1 installed/);
+  }, 30000);
+
+  test("read-back with an installPath that cannot be read: not confirmed, nothing else runs", () => {
+    const fx = fixture();
+    const missing = join(fx.dir, "gone-after-install");
+    const result = runUnattended(fx, ["update"], "", { STUB_INSTALLPATH_AFTER: missing });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    expect(result.stderr).toContain(`install not confirmed — requested v2.4.1, but the install record points at ${missing}, and that path cannot be read`);
+    expect(restarts(fx)).toEqual([]);
+    expect(schedulerCalls(fx)).toEqual([]);
+    expect(doctorRuns(fx)).toEqual([]);
+  }, 30000);
+
+  // Not pinned: a unit that cannot be planned. planWatchdogUnit throws only for a
+  // path or pinned value that cannot be written into a unit, and no stub here
+  // reaches that; the "watchdog step that throws" test covers the catch around it.
+  test("a scheduler command that fails after a typed yes: the run goes on, units are rewritten, exit 0", async () => {
+    const fx = fixture();
+    const units = staleUnits(fx);
+    const result = await runInteractive(fx, ["update"], [["Update now?", "y"], [RESTART_PROMPT, "y"]], { STUB_SCHEDULER_FAIL: "1" });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(restarts(fx)).toHaveLength(1);
+    expect(readFileSync(units.plist, "utf8")).toBe(units.before.plist.split(units.gone).join(units.launcher));
+    expect(doctorRuns(fx)).toHaveLength(1);
   }, 30000);
 
   test("read-back with no installPath and the old version in the record: not confirmed", () => {
@@ -1028,8 +1083,8 @@ const PTY_DRIVER = [
   "",
 ].join("\n");
 
-function runPty(fx: Fixture, args: string[], steps: Array<[prompt: string, keysHex: string]>) {
-  const run = spawnSync(PYTHON!, ["-I", "-c", PTY_DRIVER, JSON.stringify(steps), process.execPath, fx.cli, ...args], { encoding: "utf8", env: fx.env, timeout: 60000 });
+function runPty(fx: Fixture, args: string[], steps: Array<[prompt: string, keysHex: string]>, faults: Record<string, string> = {}) {
+  const run = spawnSync(PYTHON!, ["-I", "-c", PTY_DRIVER, JSON.stringify(steps), process.execPath, fx.cli, ...args], { encoding: "utf8", env: { ...fx.env, ...faults }, timeout: 60000 });
   expect(run.status, `${run.stdout}\n${run.stderr}`).toBe(0);
   return JSON.parse(run.stdout) as { code: number; unanswered: number; output: string };
 }
@@ -1055,6 +1110,31 @@ describe.skipIf(!PYTHON && !process.env.CI)("the restart question on a real pseu
     expect(result.output).toMatch(/needs repair — left unchanged/);
     expect(doctorRuns(fx)).toHaveLength(1);
     expect(result.output).toMatch(/done — v2\.4\.1 installed; it loads on the next gateway restart/);
+  }, 90000);
+
+  test("keys typed while the install runs are never a yes: no restart, units untouched, declined exit", () => {
+    expect(PYTHON, "python3 with the pty module is required on a hosted runner").toBeTruthy();
+    const fx = fixture();
+    const units = staleUnits(fx);
+    // `y` and Enter are sent as soon as the install command is printed, while the stub install still sleeps.
+    const result = runPty(fx, ["update"], [["Update now?", Y_ENTER], ["plugins install", Y_ENTER]], { STUB_INSTALL_SLEEP_MS: "1500" });
+    expect(result.unanswered).toBe(0);
+    expect(installs(fx)).toHaveLength(1);
+    expect(restarts(fx)).toEqual([]);
+    expectUnitsUntouched(fx, units, result.output);
+    expect(result.output).toContain("input was already waiting before the question, so it was not taken as an answer");
+    expect(result.output).not.toContain(RESTART_PROMPT);
+    expect(doctorRuns(fx)).toHaveLength(1);
+    expect(result.code, result.output).toBe(0);
+  }, 90000);
+
+  test("nothing typed early, then y after the question: restarts once", () => {
+    expect(PYTHON, "python3 with the pty module is required on a hosted runner").toBeTruthy();
+    const fx = fixture();
+    const result = runPty(fx, ["update"], [["Update now?", Y_ENTER], [RESTART_PROMPT, Y_ENTER]], { STUB_INSTALL_SLEEP_MS: "300" });
+    expect(result.unanswered).toBe(0);
+    expect(restarts(fx)).toHaveLength(1);
+    expect(result.output).not.toContain("input was already waiting");
   }, 90000);
 
   test("Ctrl-C: exit 130, no restart, no watchdog step, no doctor", () => {

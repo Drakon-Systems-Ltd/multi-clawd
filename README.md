@@ -373,11 +373,13 @@ What this means in practice:
   instance's variables, is reported as not serving this instance and rewritten
   (after a yes in `setup`; by `update` only in a run where you typed `y` or
   `yes` to its gateway-restart question on a terminal), with the previous unit
-  kept next to it as a `.bak-…` copy. In every other `update` run the unit is
-  reported and left as it is, and nothing is written. Repairing it through
-  `setup` reloads the watchdog, and that can restart the gateway at once;
-  setup's repair question takes a blank answer as yes, so wait until no turns
-  are in flight and answer on purpose. The gateway plugin and shim take the
+  kept next to it as a `.bak-…` copy. In every other `update` run that installs,
+  the unit is reported and left as it is, and nothing is written. Repairing it
+  through `setup` reloads the watchdog, and that can restart the gateway at
+  once; setup's repair question takes a blank answer as yes, so wait until no
+  turns are in flight and answer on purpose. Running `update` again does not
+  repair the unit: a run that finds the install current returns before the
+  watchdog step. The gateway plugin and shim take the
   variables from the gateway process that loads them.
 
 ## Platform support
@@ -403,7 +405,8 @@ npm i -g @drakon-systems/multi-clawd && multi-clawd update
 `update` installs from ClawHub first, offers the gateway
 restart on a terminal (only a typed `y` or `yes` restarts; without a terminal the
 restart is deferred and you run `openclaw gateway restart` yourself when no turns are
-in flight), and finishes with a doctor health check.
+in flight). After the install and the restart question it runs a doctor health check (not
+after a cancelled question or a failed install), then offers the CLI update.
 
 > ### ⚠️ Keeping up to date: there are two halves
 >
@@ -559,7 +562,8 @@ npx @drakon-systems/multi-clawd update
 
 One command: checks the registry, installs the chosen version from ClawHub, offers the gateway
 restart on a terminal (only a typed `y` or `yes` restarts; without a terminal the restart is
-deferred), and finishes with a doctor health check.
+deferred). After the install and the restart question it runs a doctor health check (not after a
+cancelled question or a failed install), then offers the CLI update.
 
 `update` makes one ClawHub install attempt, with OpenClaw's prompts on your terminal. It has
 **no automatic npm fallback**. If the ClawHub install fails, `update` stops: it does not try npm,
