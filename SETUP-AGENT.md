@@ -25,18 +25,20 @@ which claude          # Claude Code CLI must be on PATH
 node --version
 ```
 
-If OpenClaw is older than 2026.8.1, stop and tell your human to upgrade first.
-The Node requirement is whatever your installed OpenClaw release declares
-(its `package.json` `engines` field and its Node compatibility docs), not the
-dev SDK range. See README → "Node on the OpenClaw host".
+`openclaw --version` reports the CLI release only. Identify the release the
+gateway service runs separately. If either release is older than 2026.8.1,
+stop and tell your human to upgrade it first.
 
-`node --version` reports your shell's Node. The OpenClaw CLI launcher and the
-gateway service can each use a different Node. Check the Node actually used
-by each against that OpenClaw release's requirement. The shell version alone
-does not pass or fail either check.
+`node --version` reports your shell's Node. The CLI launcher and gateway
+service can each use a different Node. Check each runtime against the Node
+requirement of the OpenClaw release it actually launches (that release's
+`package.json` `engines` field and Node compatibility docs, not the dev SDK
+range). The shell version alone does not pass or fail either check. See
+README → "Node on the OpenClaw host".
 
-Stop before installing anything if you cannot find the requirement, cannot
-confirm either runtime, or find that either runtime is unsupported. **ASK
+Stop before installing anything if you cannot confirm either OpenClaw
+release, its Node requirement, or the Node it uses, or if either runtime is
+unsupported. **ASK
 YOUR HUMAN** to confirm or correct it and wait before continuing. Also stop
 and tell your human if OpenClaw refuses to start or reports an unsupported
 Node version, including after a restart in section 2. Do not change
@@ -54,6 +56,15 @@ scheduling, doctor runs):
 ```bash
 npx @drakon-systems/multi-clawd update   # installs (or updates) the OpenClaw plugin —
                                          # right flags, offers the gateway restart, doctor after
+```
+
+Run setup only if update exited successfully, did not warn that the restart
+failed, and OpenClaw neither refused to start nor reported an unsupported
+Node version. Confirm the gateway is running, unless your human chose not to
+restart it. If any required check fails or you cannot confirm it, stop and
+tell your human; do not run setup.
+
+```bash
 npx @drakon-systems/multi-clawd setup    # guided wizard: accounts, token storage, pool, watchdog
 ```
 
