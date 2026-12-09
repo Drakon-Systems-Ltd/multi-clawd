@@ -25,8 +25,26 @@ which claude          # Claude Code CLI must be on PATH
 node --version
 ```
 
-If OpenClaw is older than 2026.8.1, stop and tell your human to upgrade first.
-If `claude` is missing: `npm install -g @anthropic-ai/claude-code`.
+`openclaw --version` reports the CLI release only. Identify the release the
+gateway service runs separately. If either release is older than 2026.8.1,
+stop and tell your human to upgrade it first.
+
+`node --version` reports your shell's Node. The CLI launcher and gateway
+service can each use a different Node. Check each runtime against the Node
+requirement of the OpenClaw release it actually launches (that release's
+`package.json` `engines` field and Node compatibility docs, not the dev SDK
+range). The shell version alone does not pass or fail either check. See
+README → "Node on the OpenClaw host".
+
+Stop before installing anything if you cannot confirm either OpenClaw
+release, its Node requirement, or the Node it uses, or if either runtime is
+unsupported. **ASK
+YOUR HUMAN** to confirm or correct it and wait before continuing. Also stop
+and tell your human if OpenClaw refuses to start or reports an unsupported
+Node version. Do not change multi-clawd to work around it.
+
+Once the preflight checks pass, if `claude` is missing:
+`npm install -g @anthropic-ai/claude-code`.
 
 ## 2. Install + configure — one wizard does it
 
