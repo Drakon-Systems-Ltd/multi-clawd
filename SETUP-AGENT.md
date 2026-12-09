@@ -26,22 +26,24 @@ node --version
 ```
 
 If OpenClaw is older than 2026.8.1, stop and tell your human to upgrade first.
-If `claude` is missing: `npm install -g @anthropic-ai/claude-code`.
+The Node requirement is whatever your installed OpenClaw release declares
+(its `package.json` `engines` field and its Node compatibility docs), not the
+dev SDK range. See README → "Node on the OpenClaw host".
 
-`node --version` has no pass/fail value of its own here. The Node requirement is
-whatever your installed OpenClaw release declares (its `package.json` `engines`
-field and its Node compatibility docs), not the dev SDK range in the README. See
-README → "Node on the OpenClaw host". Note that `node --version` reports the Node
-on your shell's PATH, which may not be the Node the OpenClaw gateway service runs
-under (a service manager can use a different install); do not assume they match.
-Check the requirement against the runtime you can actually see, and ask your
-human to confirm the gateway service's runtime if you cannot.
+`node --version` reports your shell's Node. The OpenClaw CLI launcher and the
+gateway service can each use a different Node. Check the Node actually used
+by each against that OpenClaw release's requirement. The shell version alone
+does not pass or fail either check.
 
-Stop and tell your human (do not change multi-clawd to work around it) if:
-- the shell's Node does not satisfy your installed OpenClaw release's
-  requirement,
-- you cannot find that requirement for your installed release, or
-- OpenClaw refuses to start, or reports an unsupported Node version.
+Stop before installing anything if you cannot find the requirement, cannot
+confirm either runtime, or find that either runtime is unsupported. **ASK
+YOUR HUMAN** to confirm or correct it and wait before continuing. Also stop
+and tell your human if OpenClaw refuses to start or reports an unsupported
+Node version, including after a restart in section 2. Do not change
+multi-clawd to work around it.
+
+Once the preflight checks pass, if `claude` is missing:
+`npm install -g @anthropic-ai/claude-code`.
 
 ## 2. Install + configure — one wizard does it
 
