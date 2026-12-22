@@ -6,12 +6,22 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+## [2.7.5] - 2026-12-22
+
+Patch on 2.7.4: adds the limits and aliases for Claude Opus 5.6 and Sonnet 5.6.
+
 ### Added
-- **Claude Opus 5.6 and Sonnet 5.6 are known models.** `claude-opus-5-6` and
+- **Claude Opus 5.6 and Sonnet 5.6 are known models (#260).** `claude-opus-5-6` and
   `claude-sonnet-5-6` (released 21 Dec 2026) now advertise their real 1M context
   window, 128k output and 2576 px image limit. The pool did not list them
   itself; before this, a 5.6 id that was requested or configured explicitly got
   the 200k default. The `opus-5.6` and `sonnet-5.6` aliases resolve to them.
+  Both also join the built-in fallback list, so the pool lists them when
+  OpenClaw's bundled model catalog is unavailable or has no valid ids. A usable
+  bundled catalog still takes precedence and gains nothing from this list.
+
+### Documentation
+- The install docs clarify the OpenClaw Node preflight (#258).
 
 ## [2.7.4] - 2026-12-06
 
