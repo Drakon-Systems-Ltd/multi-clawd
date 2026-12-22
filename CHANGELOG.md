@@ -6,6 +6,13 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+### Added
+- **Claude Opus 5.6 and Sonnet 5.6 are known models.** `claude-opus-5-6` and
+  `claude-sonnet-5-6` (released 21 Dec 2026) now advertise their real 1M context
+  window, 128k output and 2576 px image limit. The pool did not list them
+  itself; before this, a 5.6 id that was requested or configured explicitly got
+  the 200k default. The `opus-5.6` and `sonnet-5.6` aliases resolve to them.
+
 ## [2.7.4] - 2026-12-06
 
 Patch on 2.7.3: `update` no longer retries from npm on its own, account
