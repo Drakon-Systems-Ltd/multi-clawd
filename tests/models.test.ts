@@ -72,10 +72,12 @@ describe("resolveModelSpec", () => {
     expect(opus56.contextWindow).toBe(1000000);
     expect(opus56.maxTokens).toBe(128000);
     expect(opus56.name).toBe("Claude Opus 5.6");
+    expect(opus56.imageMaxSidePx).toBe(2576);
     const sonnet56 = resolveModelSpec("claude-sonnet-5-6");
     expect(sonnet56.contextWindow).toBe(1000000);
     expect(sonnet56.maxTokens).toBe(128000);
     expect(sonnet56.name).toBe("Claude Sonnet 5.6");
+    expect(sonnet56.imageMaxSidePx).toBe(2576);
     // Opus 5.5 (released 22 Sep 2026) is a KNOWN spec — 1M context, 128k output.
     // Without it the pool advertised the model at the 200k default.
     const opus55 = resolveModelSpec("claude-opus-5-5");

@@ -112,9 +112,17 @@ function deriveName(id: string): string {
     .replace(/^Claude (\w+) (\d+) (\d)$/, "Claude $1 $2.$3");
 }
 
+/** Models that accept images up to 2576 px on the long side; everything else gets 1568. */
+const HIGH_RES_IMAGE_IDS = new Set([
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
+  "claude-opus-4-8",
+  "claude-opus-4-7",
+]);
+
 export function resolveModelSpec(id: string): ModelSpec {
   const known = KNOWN_SPECS[id];
-  const imageMaxSidePx = id === "claude-opus-4-8" || id === "claude-opus-4-7" ? 2576 : 1568;
+  const imageMaxSidePx = HIGH_RES_IMAGE_IDS.has(id) ? 2576 : 1568;
   if (known) return { ...known, imageMaxSidePx };
   return { name: deriveName(id), contextWindow: 200000, maxTokens: 64000, imageMaxSidePx };
 }
