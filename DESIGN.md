@@ -696,12 +696,14 @@ the in-turn retry never fired.
   and an early recovery both reach the operator without a pooled launch in
   between.
 - **Measured and left alone (same CLI source).** `account_on_hold` is emitted
-  only behind a remote feature flag, so it is not relied on. A past-due
-  subscription is reported under `oauth_org_not_allowed`, a kind the CLI also
-  uses for an organisation that disabled subscription access — the two differ
-  only by wording, so the kind is not classified. The organisation wording is
-  matched by its text and recorded as a credential failure (#221); the past-due
-  one is still forwarded unrecorded. `api_error: "model_requires_usage_credits"`
+  only behind a remote feature flag, so it is not relied on. A refused
+  subscription is reported under `oauth_org_not_allowed`. From 2.1.352 the CLI
+  words a past-due or ended plan, a missing seat and an organisation that
+  disabled access the same way ("can't use your Claude subscription, usually
+  because …"), so they cannot be told apart; that text, and the older
+  "organization has disabled Claude subscription access", are recorded as a
+  credential failure (#221). The kind is not matched, because a refused Console
+  sign-in carries it too. `api_error: "model_requires_usage_credits"`
   (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
   refusal — a limit, not an account fault — and stays on the limit/transient
   paths.

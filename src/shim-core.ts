@@ -954,10 +954,11 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /please run \/login/i,
   /not logged in/i,
   /unauthori[sz]ed/i,
-  // #221: the organisation switched subscription access off, so every turn on
-  // this account is refused. The subject is required: "disabled" alone also
-  // describes features and API keys.
+  // #221: this account's subscription may not be used, so every turn on it is
+  // refused. The CLI's wording before 2.1.352, then from it. Neither proves the
+  // cause: both have covered an ended plan as well as an organisation's choice.
   /organi[sz]ation has disabled .{0,40}subscription access/i,
+  /claude code can.?t use your claude subscription/i,
 ];
 
 /** Longest failure-reason snippet persisted to the state file. */
@@ -974,7 +975,7 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
   // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
   if (
-    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access)/i.test(
+    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access|your claude subscription)/i.test(
       line,
     )
   ) {
@@ -1019,12 +1020,13 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
 // Not recognised here, deliberately (same source):
 //   - `account_on_hold` is emitted only behind a remote feature flag in those
 //     builds, so it cannot be relied on to appear.
-//   - a past-due SUBSCRIPTION ("Claude Code can't use your Claude
-//     subscription, usually because a payment is past due …") is reported
-//     under the kind `oauth_org_not_allowed`, which the CLI also uses for an
-//     organisation that disabled subscription access; the two differ only by
-//     wording. The latter is a credential failure, matched by its text in
-//     AUTH_FAILURE_PATTERNS (#221); the kind itself is matched nowhere.
+//   - a refused SUBSCRIPTION ("Claude Code can't use your Claude
+//     subscription, usually because …") is reported under the kind
+//     `oauth_org_not_allowed`. Since 2.1.352 one text covers a past-due or
+//     ended plan, a missing seat and an organisation that disabled access, so
+//     it is recorded as a credential failure (AUTH_FAILURE_PATTERNS, #221), not
+//     as billing. The kind itself is not matched: a refused Console sign-in
+//     carries it too.
 //   - `api_error: "model_requires_usage_credits"` (kind `rate_limit`, 429):
 //     the model runs on usage credits for this account and they are off or
 //     used up. Model-scoped and reset-bearing — a limit, not an account

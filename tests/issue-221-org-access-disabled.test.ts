@@ -3,9 +3,11 @@
  * turn on the account, but no recorded state said so: the account kept a clean
  * record and every later launch chose it again (#221).
  *
- * fixtures/cli-org-access-disabled.jsonl is CONSTRUCTED, not captured: the
- * envelope of cli-not-logged-in.jsonl (a real capture) carrying this refusal's
- * text and typed kind as they appear in the public CLI package.
+ * The CLI has worded this refusal two ways, so there is a fixture for each:
+ * cli-org-access-disabled.jsonl (before 2.1.352) and cli-subscription-refused.jsonl
+ * (2.1.352 on). Both are CONSTRUCTED, not captured: the envelope of
+ * cli-not-logged-in.jsonl (a real capture) carrying the text the public CLI
+ * uses, and the typed kind its docs give for this refusal.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -15,12 +17,22 @@ import { describe, expect, test } from "vitest";
 import { classifyAccountHealth, pickPoolAccountForLaunch } from "../src/health";
 import { parseAuthFailure, type AccountHealthState } from "../src/shim-core";
 
-const FIXTURE = join(__dirname, "fixtures", "cli-org-access-disabled.jsonl");
 const SHIM = join(__dirname, "..", "dist", "shim.js");
-const LINES = readFileSync(FIXTURE, "utf8").trim().split("\n");
+/** Mirrors the cap on a persisted reason. */
+const REASON_MAX = 200;
 const REFUSAL =
   "Your organization has disabled Claude subscription access for Claude Code · " +
   "Use an Anthropic API key instead, or ask your admin to enable access";
+const WORDINGS = [
+  ["before 2.1.352", "cli-org-access-disabled.jsonl", REFUSAL],
+  [
+    "2.1.352 on",
+    "cli-subscription-refused.jsonl",
+    "Claude Code can't use your Claude subscription, usually because your organization's payment is past due, " +
+      "its plan has ended, or you don't have a seat that includes Claude Code · Ask an owner",
+  ],
+] as const;
+const fixture = (name: string) => readFileSync(join(__dirname, "fixtures", name), "utf8");
 
 const errorResult = (result: string, extra: object = {}) =>
   JSON.stringify({ type: "result", subtype: "success", is_error: true, result, ...extra });
@@ -49,26 +61,32 @@ function runShim(stdout: string, exitCode: number) {
   return { res, state: () => JSON.parse(readFileSync(stateFile, "utf8")) as AccountHealthState };
 }
 
-describe("disabled subscription access is a credential failure (#221)", () => {
+describe.each(WORDINGS)("refused subscription access is a credential failure (#221), CLI %s", (_cli, file, text) => {
   test("every record of the refusal is recognised, with the CLI's text as the reason", () => {
-    expect(LINES).toHaveLength(2);
-    for (const line of LINES) expect(parseAuthFailure(line)).toEqual({ reason: REFUSAL });
+    const lines = fixture(file).trim().split("\n");
+    expect(lines).toHaveLength(2);
+    for (const line of lines) {
+      const reason = parseAuthFailure(line)?.reason;
+      expect(reason?.startsWith(text)).toBe(true);
+      expect(reason!.length).toBeLessThanOrEqual(REASON_MAX);
+    }
   });
 
-  test("it is recognised without the API-key advice that follows it", () => {
-    // The advice alone would satisfy the pre-filter and hide a gap in it.
-    const text = "Your organization has disabled Claude subscription access for Claude Code";
-    expect(parseAuthFailure(errorResult(text))).toEqual({ reason: text });
+  test("it is recognised without the advice that follows it", () => {
+    // Advice naming an API key would satisfy the pre-filter and hide a gap in it.
+    const bare = text.split(" · ")[0]!;
+    expect(parseAuthFailure(errorResult(bare))).toEqual({ reason: bare });
   });
 
   test("the built shim records it, forwards the output unchanged, and the pool leaves the account", () => {
-    const stdout = readFileSync(FIXTURE, "utf8");
+    const stdout = fixture(file);
     const { res, state } = runShim(stdout, 1);
     expect(res.status).toBe(1);
     expect(res.stdout).toBe(stdout);
 
     const recorded = state();
-    expect(recorded.credential).toMatchObject({ status: "failed", reason: REFUSAL });
+    expect(recorded.credential).toMatchObject({ status: "failed" });
+    expect(recorded.credential?.reason?.startsWith(text)).toBe(true);
     const now = recorded.credential!.seenAt;
     const claw1 = classifyAccountHealth(recorded, {}, now);
     expect(claw1.verdict).toBe("credential_failed");
@@ -83,8 +101,8 @@ describe("neighbouring errors are not (#221)", () => {
     ["a throttle", errorResult("API Error: Rate limited", { api_error_status: 429, error: "rate_limit" })],
     ["a server error", errorResult("API Error: Internal server error", { api_error_status: 500 })],
     [
-      "a past-due subscription, which shares the typed kind",
-      errorResult("Claude Code can't use your Claude subscription, usually because a payment is past due", {
+      "a Console sign-in, which shares the typed kind",
+      errorResult("Claude Code can't use the Anthropic Console sign-in saved on this computer", {
         error: "oauth_org_not_allowed",
       }),
     ],
