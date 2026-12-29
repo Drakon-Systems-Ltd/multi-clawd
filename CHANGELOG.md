@@ -6,13 +6,43 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+## [2.7.5] - 2026-12-22
+
+Patch on 2.7.4: adds the limits and aliases for Claude Opus 5.6 and Sonnet 5.6.
+
+### Added
+- **Claude Opus 5.6 and Sonnet 5.6 are known models (#260).** `claude-opus-5-6` and
+  `claude-sonnet-5-6` (released 21 Dec 2026) now advertise their real 1M context
+  window, 128k output and 2576 px image limit. The pool did not list them
+  itself; before this, a 5.6 id that was requested or configured explicitly got
+  the 200k default. The `opus-5.6` and `sonnet-5.6` aliases resolve to them.
+  Both also join the built-in fallback list, so the pool lists them when
+  OpenClaw's bundled model catalog is unavailable or has no valid ids. A usable
+  bundled catalog still takes precedence and gains nothing from this list.
+
+### Documentation
+- The install docs clarify the OpenClaw Node preflight (#258).
+
+## [2.7.4] - 2026-12-06
+
+Patch on 2.7.3: `update` no longer retries from npm on its own, account
+config backups stay distinct, and unsettled session-affinity reads report
+their outcome.
+
 ### Changed
-- `update` no longer falls back to npm automatically; on a ClawHub failure it stops and prints the manual npm-source command (#216, #240).
-  It makes one ClawHub install attempt with stdin, stdout and stderr on the terminal, so OpenClaw's
-  interactive install prompts work again. A failed install exits nonzero before npm and before any
-  gateway restart. An interrupted install never tries npm or restarts the gateway, but may end
-  before the manual command is printed. This supersedes the unreleased availability classifier
-  (#202) and its follow-up fix (#206).
+- **`update` no longer falls back to npm automatically (#216, #243).** v2.7.3
+  retried from npm when ClawHub's output looked like an availability failure
+  (version not found, HTTP 5xx, DNS or connection errors). `update` now makes
+  one ClawHub install attempt with stdin, stdout and stderr on the terminal,
+  so OpenClaw's interactive install prompts work. A failed install exits
+  nonzero before npm and before any gateway restart, and prints the manual
+  `npm:` retry for the exact version. An interrupted install never tries npm
+  or restarts the gateway, but may end before that command is printed. This
+  replaces three merged-but-unreleased changes to the old fallback (#196,
+  #202/#203, #206/#207), which never shipped.
+- **Unsettled session-affinity reads now report their outcome (#190).** If a
+  bounded pin read does not settle, the shim writes one anonymous stderr note.
+  Settled reads stay silent; the note names no session, account or path.
 
 ### Fixed
 - **`multi-clawd account enable|disable` could fail when two changes shared a
@@ -22,6 +52,21 @@ versioning from v1.0.
   name is taken now gets the next free `-<n>` suffix. Creation is still
   exclusive, an existing backup is never overwritten, and any other backup
   failure still stops the change before the config is touched.
+
+### Documentation
+- The manual npm retry in README, SETUP-AGENT.md and PUBLISHING.md names the
+  `npm:` source explicitly, matching what `update` prints.
+- Source installs use `npm ci` (SETUP-AGENT: `npm ci --include=dev`); the
+  README explains the npm 10 lockfile rewrite and records verified macOS
+  source builds (#194, #210).
+- Weekly usage output is explained when the 5-hour window is absent (#204/#205).
+- The README compares Hermes Agent and OpenClaw pool capabilities (#211/#212).
+- The roadmap and design note clarify that optional shimmed session affinity
+  shipped in v2.4, and state the shim-lock limit (#191/#192).
+
+CI-only changes (SDK compatibility lanes, macOS source-install smoke test,
+approval-policy check: #200/#201, #209, #213/#214, #217, #218) do not change
+the published package.
 
 ## [2.7.3] - 2026-11-15
 

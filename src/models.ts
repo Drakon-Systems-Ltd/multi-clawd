@@ -37,12 +37,14 @@ export interface CatalogEntry {
 /** Aliases the claude CLI itself accepts; short forms pass through unchanged. */
 export const MODEL_ALIASES: Record<string, string> = {
   opus: "opus",
+  "opus-5.6": "claude-opus-5-6",
   "opus-5.5": "claude-opus-5-5",
   "opus-5": "claude-opus-5",
   "opus-4.8": "claude-opus-4-8",
   "opus-4.7": "claude-opus-4-7",
   "opus-4.6": "claude-opus-4-6",
   sonnet: "sonnet",
+  "sonnet-5.6": "claude-sonnet-5-6",
   "sonnet-5.5": "claude-sonnet-5-5",
   "sonnet-4.6": "claude-sonnet-4-6",
   haiku: "haiku",
@@ -51,6 +53,9 @@ export const MODEL_ALIASES: Record<string, string> = {
 
 /** Known specs — used when available; unknown modern ids fall back to defaults. */
 const KNOWN_SPECS: Record<string, Omit<ModelSpec, "imageMaxSidePx">> = {
+  // Opus 5.6 and Sonnet 5.6 (released 21 Dec 2026): 1M context, 128k output per the models overview.
+  "claude-opus-5-6": { name: "Claude Opus 5.6", contextWindow: 1000000, maxTokens: 128000 },
+  "claude-sonnet-5-6": { name: "Claude Sonnet 5.6", contextWindow: 1000000, maxTokens: 128000 },
   // Opus 5.5 (released 22 Sep 2026): 1M context, 128k output per the models overview.
   "claude-opus-5-5": { name: "Claude Opus 5.5", contextWindow: 1000000, maxTokens: 128000 },
   "claude-opus-5": { name: "Claude Opus 5", contextWindow: 1000000, maxTokens: 128000 },
@@ -107,9 +112,17 @@ function deriveName(id: string): string {
     .replace(/^Claude (\w+) (\d+) (\d)$/, "Claude $1 $2.$3");
 }
 
+/** Models that accept images up to 2576 px on the long side; everything else gets 1568. */
+const HIGH_RES_IMAGE_IDS = new Set([
+  "claude-opus-5-6",
+  "claude-sonnet-5-6",
+  "claude-opus-4-8",
+  "claude-opus-4-7",
+]);
+
 export function resolveModelSpec(id: string): ModelSpec {
   const known = KNOWN_SPECS[id];
-  const imageMaxSidePx = id === "claude-opus-4-8" || id === "claude-opus-4-7" ? 2576 : 1568;
+  const imageMaxSidePx = HIGH_RES_IMAGE_IDS.has(id) ? 2576 : 1568;
   if (known) return { ...known, imageMaxSidePx };
   return { name: deriveName(id), contextWindow: 200000, maxTokens: 64000, imageMaxSidePx };
 }
