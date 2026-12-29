@@ -698,8 +698,10 @@ the in-turn retry never fired.
 - **Measured and left alone (same CLI source).** `account_on_hold` is emitted
   only behind a remote feature flag, so it is not relied on. A past-due
   subscription is reported under `oauth_org_not_allowed`, a kind the CLI also
-  uses for an organisation that disabled OAuth — the two differ only by
-  wording, so neither is classified. `api_error: "model_requires_usage_credits"`
+  uses for an organisation that disabled subscription access — the two differ
+  only by wording, so the kind is not classified. The organisation wording is
+  matched by its text and recorded as a credential failure (#221); the past-due
+  one is still forwarded unrecorded. `api_error: "model_requires_usage_credits"`
   (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
   refusal — a limit, not an account fault — and stays on the limit/transient
   paths.
