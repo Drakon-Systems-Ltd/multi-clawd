@@ -695,18 +695,19 @@ the in-turn retry never fired.
   every heartbeat re-derives it from the account's current state, so expiry
   and an early recovery both reach the operator without a pooled launch in
   between.
-- **Measured and left alone (same CLI source).** `account_on_hold` is emitted
-  only behind a remote feature flag, so it is not relied on. A refused
-  subscription is reported under `oauth_org_not_allowed`. From 2.1.352 the CLI
-  words a past-due or ended plan, a missing seat and an organisation that
-  disabled access the same way ("can't use your Claude subscription, usually
-  because …"), so they cannot be told apart; that text, and the older
+- **A refused subscription is not billing (#221).** It is reported under
+  `oauth_org_not_allowed`. From 2.1.352 the CLI words a past-due or ended plan
+  and a missing seat the same way ("can't use your Claude subscription, usually
+  because …"), and no longer has a separate text for an organisation that
+  disabled access, so the causes cannot be told apart. That text, and the older
   "organization has disabled Claude subscription access", are recorded as a
-  credential failure (#221). The kind is not matched, because a refused Console
-  sign-in carries it too. `api_error: "model_requires_usage_credits"`
-  (a 429 carrying `rate_limit_info`) is a model-scoped, reset-bearing
-  refusal — a limit, not an account fault — and stays on the limit/transient
-  paths.
+  credential failure. The kind is not matched, because a refused Console
+  sign-in carries it too.
+- **Measured and left alone (same CLI source).** `account_on_hold` is emitted
+  only behind a remote feature flag, so it is not relied on.
+  `api_error: "model_requires_usage_credits"` (a 429 carrying
+  `rate_limit_info`) is a model-scoped, reset-bearing refusal — a limit, not an
+  account fault — and stays on the limit/transient paths.
 
 ## v1.9: one pool, both Claude transports
 
