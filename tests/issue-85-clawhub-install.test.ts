@@ -56,19 +56,68 @@ describe("ClawHub install decisions", () => {
   });
 });
 
+const INSPECT = ["plugins", "inspect", "multi-clawd", "--json"];
+/** The one thing `update` may ask npm: the published version, before any install. */
+const NPM_VERSION_LOOKUP = ["view", PKG, "version"];
+
 /**
- * The parent environment with every OPENCLAW_* variable removed
- * (OPENCLAW_HOME, OPENCLAW_STATE_DIR, OPENCLAW_CONFIG_PATH, OPENCLAW_PROFILE,
- * ...), so scripts/_shared.mjs resolves every OpenClaw path under the
- * temporary HOME and never reaches the real installation (#240 F8).
+ * The whole environment of a fixture process: nothing is inherited. HOME is
+ * the disposable home and PATH is the fixture bin alone, so the only commands
+ * the script under test can start are the fakes written there. A command with
+ * no fake is ENOENT; it is never the host's real openclaw, npm, claude,
+ * systemctl or launchctl. No OPENCLAW_*, CLAUDE_*, XDG_* or npm_config_* value
+ * leaks in either, so every path scripts/_shared.mjs resolves lies under that
+ * home and nothing reads a real installation or credential (#240 F8).
  */
-function isolatedEnv(home: string, extra: Record<string, string>): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) if (!key.startsWith("OPENCLAW_")) env[key] = value;
-  return { ...env, HOME: home, ...extra };
+function hermeticEnv(home: string, bin: string, extra: Record<string, string>): NodeJS.ProcessEnv {
+  return { HOME: home, PATH: bin, ...extra };
 }
 
-function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installedVersion?: string; latestVersion?: string; failure?: string; failureStdout?: string; failureTermination?: "SIGINT" | 130 }) {
+/**
+ * A fake command on the fixture PATH. It appends `[name, ...argv]` to CALL_LOG
+ * before running `body` (which sees `fs` and the argv as `a`), so a test reads
+ * every command that was started, in order. The shebang is an absolute node
+ * path: the fakes need nothing from PATH themselves.
+ */
+function fakeCommand(bin: string, name: string, body: string): void {
+  const file = join(bin, name);
+  writeFileSync(file, [
+    `#!${process.execPath}`,
+    "const fs = require('node:fs');",
+    "const a = process.argv.slice(2);",
+    `fs.appendFileSync(process.env.CALL_LOG, JSON.stringify([${JSON.stringify(name)}, ...a]) + '\\n');`,
+    body,
+    "",
+  ].join("\n"));
+  chmodSync(file, 0o755);
+}
+
+/** Every logged call as `[command, ...argv]`, in the order the commands started. */
+function readCalls(log: string): string[][] {
+  return readFileSync(log, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+}
+
+/** The argv of each call to one command. */
+function argvOf(calls: string[][], command: string): string[][] {
+  return calls.filter((call) => call[0] === command).map((call) => call.slice(1));
+}
+
+type FakeCliOptions = {
+  clawhubFails: boolean;
+  trackedSource?: string;
+  installedVersion?: string;
+  latestVersion?: string;
+  failure?: string;
+  failureStdout?: string;
+  failureTermination?: "SIGINT" | 130;
+  /** Lines a successful fake install writes to its own stdout and stderr. */
+  successStdout?: string;
+  successStderr?: string;
+  /** Make `openclaw` impossible to start once the pre-install checks have run. */
+  installSpawnError?: "ENOENT" | "EACCES";
+};
+
+function fakeCli(opts: FakeCliOptions) {
   const dir = mkdtempSync(join(tmpdir(), "mc-85-"));
   tempDirs.push(dir);
   const app = join(dir, "app");
@@ -86,36 +135,126 @@ function fakeCli(opts: { clawhubFails: boolean; trackedSource?: string; installe
   writeFileSync(join(app, "scripts", "doctor.mjs"), "process.exit(0);\n");
   writeFileSync(join(plugin, "package.json"), JSON.stringify({ version: opts.installedVersion ?? "2.4.1" }));
   const log = join(dir, "calls.jsonl");
-  const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${opts.trackedSource ? JSON.stringify({ source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin }) : "null"} })); process.exit(0); }\nif (a[0] === 'plugins' && a[1] === 'install' && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') { ${opts.failureStdout ? `console.log(${JSON.stringify(opts.failureStdout)}); ` : ""}console.error(${JSON.stringify(opts.failure ?? "Package not found on ClawHub.")}); ${opts.failureTermination === "SIGINT" ? "process.kill(process.pid, 'SIGINT')" : `process.exit(${opts.failureTermination ?? 1})`}; }\nif (a[0] === 'plugins' && a[1] === 'install' && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }\nprocess.exit(0);\n`);
-  chmodSync(openclaw, 0o755);
-  const npm = join(bin, "npm");
-  writeFileSync(npm, `#!${process.execPath}\nif (${JSON.stringify(opts.latestVersion ?? "2.4.1")} === 'missing') process.exit(1); console.log(${JSON.stringify(opts.latestVersion ?? "2.4.1")});\n`);
-  chmodSync(npm, 0o755);
+  writeFileSync(log, "");
+  const failure = opts.failure ?? "Package not found on ClawHub.";
+  const fake = {
+    record: opts.trackedSource ? { source: opts.trackedSource, version: opts.installedVersion ?? "2.4.1", installPath: plugin } : null,
+    failure,
+    failureStdout: opts.failureStdout,
+    failureTermination: opts.failureTermination ?? 1,
+    successStdout: opts.successStdout,
+    successStderr: opts.successStderr,
+    installSpawnError: opts.installSpawnError,
+  };
+  // `plugins inspect` is the last openclaw call before the install, so that is
+  // where the fake removes itself (ENOENT) or drops its execute bit (EACCES):
+  // the install is then a spawn that cannot start. PATH holds only this bin, so
+  // the failed lookup cannot fall through to a real openclaw.
+  fakeCommand(bin, "openclaw", [
+    `const o = ${JSON.stringify(fake)};`,
+    "const install = a[0] === 'plugins' && a[1] === 'install';",
+    "if (a[0] === 'plugins' && a[1] === 'inspect') {",
+    "  console.log(JSON.stringify({ install: o.record }));",
+    "  if (o.installSpawnError === 'ENOENT') fs.unlinkSync(__filename);",
+    "  if (o.installSpawnError === 'EACCES') fs.chmodSync(__filename, 0o644);",
+    "  process.exit(0);",
+    "}",
+    "if (install && a[2].startsWith('clawhub:') && process.env.CLAWHUB_FAIL === '1') {",
+    "  if (o.failureStdout) console.log(o.failureStdout);",
+    "  console.error(o.failure);",
+    "  if (o.failureTermination === 'SIGINT') process.kill(process.pid, 'SIGINT');",
+    "  process.exit(o.failureTermination === 'SIGINT' ? 1 : o.failureTermination);",
+    "}",
+    "if (install && a[2].startsWith('clawhub:')) {",
+    "  if (o.successStdout) console.log(o.successStdout);",
+    "  if (o.successStderr) console.error(o.successStderr);",
+    "}",
+    "if (install && a.includes('--pin') && !a[2].startsWith('npm:')) { console.error('Bare pinned specs resolve to ClawHub'); process.exit(1); }",
+    "process.exit(0);",
+  ].join("\n"));
+  // Only the version lookup is answered; any other npm command fails, and is
+  // logged like every call so a test can see it was attempted.
+  fakeCommand(bin, "npm", [
+    `const latest = ${JSON.stringify(opts.latestVersion ?? "2.4.1")};`,
+    "if (a[0] !== 'view' || latest === 'missing') process.exit(1);",
+    "console.log(latest);",
+  ].join("\n"));
   const result = spawnSync(process.execPath, [join(app, "scripts", "cli.mjs"), "update"], {
     encoding: "utf8",
-    env: isolatedEnv(home, { PATH: `${bin}:${process.env.PATH}`, CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" }),
+    env: hermeticEnv(home, bin, { CALL_LOG: log, CLAWHUB_FAIL: opts.clawhubFails ? "1" : "0" }),
     timeout: 30000,
   });
-  const calls = readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line) as string[]);
-  return { result, installs: calls.filter((args) => args[0] === "plugins" && args[1] === "install"), calls };
+  const sequence = readCalls(log);
+  const calls = argvOf(sequence, "openclaw");
+  return {
+    result,
+    /** Every fake command started, as `[command, ...argv]`, in order. */
+    sequence,
+    /** The argv of each openclaw call. */
+    calls,
+    installs: calls.filter((args) => args[0] === "plugins" && args[1] === "install"),
+    npmCalls: argvOf(sequence, "npm"),
+    failure,
+  };
 }
 
 describe("multi-clawd update OpenClaw calls", () => {
+  /** npm is asked for the published version once, before any install, and for nothing else. */
+  function expectOnlyVersionLookup({ sequence, npmCalls }: ReturnType<typeof fakeCli>) {
+    expect(npmCalls).toEqual([NPM_VERSION_LOOKUP]);
+    const lookup = sequence.findIndex((call) => call[0] === "npm");
+    const install = sequence.findIndex((call) => call[0] === "openclaw" && call[1] === "plugins" && call[2] === "install");
+    if (install !== -1) expect(lookup).toBeLessThan(install);
+  }
+
   test("installs once from ClawHub and continues after success", () => {
-    const { result, installs, calls } = fakeCli({ clawhubFails: false });
+    const run = fakeCli({ clawhubFails: false });
+    const { result, installs, calls } = run;
     expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
     expect(installs).toEqual([CLAWHUB_INSTALL]);
     expect(calls.some((a) => a[0] === "gateway" && a[1] === "restart")).toBe(true);
+    expectOnlyVersionLookup(run);
+  });
+
+  test("the pre-install checks run in order and nothing else precedes the install", () => {
+    const { sequence } = fakeCli({ clawhubFails: false });
+    const install = sequence.findIndex((call) => call[1] === "plugins" && call[2] === "install");
+    expect(sequence.slice(0, install + 1)).toEqual([
+      ["openclaw", "--version"],
+      ["openclaw", ...INSPECT],
+      ["npm", ...NPM_VERSION_LOOKUP],
+      ["openclaw", ...CLAWHUB_INSTALL],
+    ]);
+  });
+
+  test("a successful install's stdout and stderr reach the caller on the same streams", () => {
+    const successStdout = `fake-child stdout: installed ${RELEASE}`;
+    const successStderr = "fake-child stderr: 1 advisory";
+    const { result } = fakeCli({ clawhubFails: false, successStdout, successStderr });
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout).toContain(successStdout);
+    expect(result.stderr).toContain(successStderr);
+    expect(result.stderr).not.toContain(successStdout);
+    expect(result.stdout).not.toContain(successStderr);
+    const announced = result.stdout.indexOf(`openclaw ${CLAWHUB_INSTALL.join(" ")}`);
+    expect(announced).toBeGreaterThanOrEqual(0);
+    expect(announced).toBeLessThan(result.stdout.indexOf(successStdout));
   });
 
   /** #216/#240: any ClawHub failure stops; npm is never tried automatically. */
   function expectStoppedWithManualRetry(run: ReturnType<typeof fakeCli>, version = "2.4.1") {
-    const { result, installs, calls } = run;
+    const { result, installs, calls, sequence, failure } = run;
     expect(result.status, `${result.stdout}\n${result.stderr}`).not.toBe(0);
     expect(installs).toEqual([clawhubInstallArgs(PKG, version)]);
     expect(calls.some((a) => a[1] === "install" && String(a[2]).startsWith("npm:"))).toBe(false);
     expect(calls.some((a) => a[0] === "gateway")).toBe(false);
+    expectOnlyVersionLookup(run);
+    // The failed install is the last command started: no npm, gateway or doctor after it.
+    expect(sequence.at(-1)).toEqual(["openclaw", ...clawhubInstallArgs(PKG, version)]);
+    // The child's own failure text is on the caller's stderr, above the advice that points at it.
+    expect(result.stderr).toContain(failure);
+    expect(result.stderr.indexOf(failure)).toBeLessThan(result.stderr.indexOf("ClawHub install failed"));
+    expect(result.stdout).not.toContain(failure);
     expect(result.stderr).toMatch(/npm was not tried/);
     expect(result.stderr).toContain(manualNpmInstallCommand(PKG, version));
   }
@@ -134,18 +273,38 @@ describe("multi-clawd update OpenClaw calls", () => {
   });
 
   test("a progress line on stdout before the failure still stops (no classification)", () => {
-    const run = fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureStdout: `Resolving clawhub:${RELEASE}…` });
+    const failureStdout = `Resolving clawhub:${RELEASE}…`;
+    const run = fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureStdout });
     expectStoppedWithManualRetry(run);
+    expect(run.result.stdout).toContain(failureStdout);
+    expect(run.result.stderr).not.toContain(failureStdout);
   });
 
   test.each(["SIGINT", 130] as const)("an interrupted ClawHub install (%s) stops with no npm and no gateway call", (failureTermination) => {
     expectStoppedWithManualRetry(fakeCli({ clawhubFails: true, failure: "Package not found on ClawHub.", failureTermination }));
   });
 
+  test.each(["ENOENT", "EACCES"] as const)("an install that cannot be spawned (%s) stops with the spawn error, no npm and no gateway call", (installSpawnError) => {
+    const run = fakeCli({ clawhubFails: false, installSpawnError });
+    const { result, installs, sequence } = run;
+    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(1);
+    // The install was announced, but no child ever ran: a started fake would have logged itself.
+    expect(result.stdout).toContain(`openclaw ${CLAWHUB_INSTALL.join(" ")}`);
+    expect(installs).toEqual([]);
+    expectOnlyVersionLookup(run);
+    expect(sequence.at(-1)).toEqual(["npm", ...NPM_VERSION_LOOKUP]);
+    const spawnError = `spawnSync openclaw ${installSpawnError}`;
+    expect(result.stderr).toContain(spawnError);
+    expect(result.stderr.indexOf(spawnError)).toBeLessThan(result.stderr.indexOf("ClawHub install failed"));
+    expect(result.stderr).toMatch(/npm was not tried/);
+    expect(result.stderr).toContain(MANUAL_NPM);
+  });
+
   test("an up-to-date npm install is offered migration to ClawHub", () => {
-    const { result, installs } = fakeCli({ clawhubFails: false, trackedSource: "npm" });
-    expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
-    expect(installs).toEqual([CLAWHUB_INSTALL]);
+    const run = fakeCli({ clawhubFails: false, trackedSource: "npm" });
+    expect(run.result.status, `${run.result.stdout}\n${run.result.stderr}`).toBe(0);
+    expect(run.installs).toEqual([CLAWHUB_INSTALL]);
+    expectOnlyVersionLookup(run);
   });
 
   test("source migration pins the installed version even when registry is older", () => {
@@ -158,13 +317,29 @@ describe("multi-clawd update OpenClaw calls", () => {
 
   test("missing or malformed target never starts an install", () => {
     for (const latestVersion of ["missing", "bad-version"]) {
-      const { result, installs } = fakeCli({ clawhubFails: false, latestVersion });
+      const run = fakeCli({ clawhubFails: false, latestVersion });
+      const { result, installs, sequence } = run;
       expect(result.status).not.toBe(0);
       expect(installs).toHaveLength(0);
       expect(result.stdout).not.toContain("vundefined");
+      // The lookup is the last command started: nothing follows a target that cannot be used.
+      expectOnlyVersionLookup(run);
+      expect(sequence.at(-1)).toEqual(["npm", ...NPM_VERSION_LOOKUP]);
     }
   });
 });
+
+/**
+ * Every command doctor may start in these fixtures. Each is a fake on the
+ * fixture PATH; the scheduler queries fail, as on a host with no user manager.
+ */
+const DOCTOR_COMMANDS = [
+  ["openclaw", ...INSPECT],
+  ["claude", "--version"],
+  ["launchctl", "list"],
+  ["systemctl", "--user", "list-timers", "--all"],
+];
+const FAKE_CLAUDE_VERSION = "0.0.0 (fixture)";
 
 function fakeDoctor(opts: { installed: boolean; source?: string; customPath?: boolean; omitLegacyPath?: boolean }) {
   const dir = mkdtempSync(join(tmpdir(), "mc-85-doctor-"));
@@ -177,6 +352,7 @@ function fakeDoctor(opts: { installed: boolean; source?: string; customPath?: bo
   mkdirSync(stateDir, { recursive: true });
   const configPath = join(home, ".openclaw", "openclaw.json");
   writeFileSync(configPath, JSON.stringify({ plugins: opts.installed ? { entries: { "multi-clawd": { enabled: true, config: { accounts: [] } } }, installs: { "multi-clawd": { source: opts.source ?? "npm", version: "2.4.0", ...(opts.omitLegacyPath ? {} : { installPath: extension }) } } } : {} }));
+  // A fresh registry answer, so doctor has no reason to ask npm.
   writeFileSync(join(stateDir, "registry-check.json"), JSON.stringify({ latest: "0.0.1", checkedAt: Date.now() }));
   if (opts.installed) {
     mkdirSync(extension, { recursive: true });
@@ -185,22 +361,23 @@ function fakeDoctor(opts: { installed: boolean; source?: string; customPath?: bo
   const log = join(dir, "calls.jsonl");
   writeFileSync(log, "");
   const record = JSON.stringify({ source: opts.source ?? "npm", version: "2.4.0", installPath: extension });
-  const openclaw = join(bin, "openclaw");
-  writeFileSync(openclaw, `#!${process.execPath}\nconst { appendFileSync } = require('node:fs');\nconst a = process.argv.slice(2);\nappendFileSync(process.env.CALL_LOG, JSON.stringify(a) + '\\n');\nif (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${record} })); process.exit(0); }\nprocess.exit(1);\n`);
-  chmodSync(openclaw, 0o755);
+  fakeCommand(bin, "openclaw", `if (a[0] === 'plugins' && a[1] === 'inspect') { console.log(JSON.stringify({ install: ${record} })); process.exit(0); }\nprocess.exit(1);`);
+  fakeCommand(bin, "claude", `if (a.length === 1 && a[0] === '--version') { console.log(${JSON.stringify(FAKE_CLAUDE_VERSION)}); process.exit(0); }\nprocess.exit(1);`);
+  for (const name of ["npm", "launchctl", "systemctl"]) fakeCommand(bin, name, "process.exit(1);");
   const run = () => {
     const result = spawnSync(process.execPath, [join(ROOT, "scripts", "doctor.mjs")], {
       encoding: "utf8",
-      env: isolatedEnv(home, { PATH: `${bin}:${process.env.PATH}`, CALL_LOG: log }),
+      env: hermeticEnv(home, bin, { CALL_LOG: log }),
       timeout: 30000,
     });
     expect(result.error).toBeUndefined();
     return result.stdout + result.stderr;
   };
-  const inspects = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean)
-    .map((line) => JSON.parse(line) as string[]).filter((a) => a[0] === "plugins" && a[1] === "inspect").length;
-  const calls = () => readFileSync(log, "utf8").trim().split("\n").filter(Boolean);
-  return { run, inspects, calls, configPath, extension };
+  /** Every fake command doctor started, as `[command, ...argv]`. */
+  const commands = () => readCalls(log);
+  const inspects = () => argvOf(commands(), "openclaw").filter((a) => a[0] === "plugins" && a[1] === "inspect").length;
+  const calls = () => argvOf(commands(), "openclaw");
+  return { run, inspects, calls, commands, configPath, extension };
 }
 
 describe("doctor install source", () => {
@@ -256,5 +433,18 @@ describe("doctor install source", () => {
     const { run, calls } = fakeDoctor({ installed: false });
     run();
     expect(calls()).toHaveLength(0);
+  });
+
+  test("doctor starts only the fixture's fake commands and never asks npm", () => {
+    for (const installed of [true, false]) {
+      const { run, commands } = fakeDoctor({ installed, source: "npm" });
+      const output = run();
+      // The claude doctor found is the fixture's, not one from the host PATH.
+      expect(output).toContain(`claude on PATH (${FAKE_CLAUDE_VERSION})`);
+      const started = commands();
+      expect(started).toContainEqual(["claude", "--version"]);
+      expect(started.filter((call) => call[0] === "npm")).toEqual([]);
+      for (const call of started) expect(DOCTOR_COMMANDS).toContainEqual(call);
+    }
   });
 });
