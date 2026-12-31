@@ -3,11 +3,12 @@
  * turn on the account, but no recorded state said so: the account kept a clean
  * record and every later launch chose it again (#221).
  *
- * The CLI has worded this refusal two ways, so there is a fixture for each:
- * cli-org-access-disabled.jsonl (before 2.1.352) and cli-subscription-refused.jsonl
- * (2.1.352 on). Both are CONSTRUCTED, not captured: the envelope of
- * cli-not-logged-in.jsonl (a real capture) carrying the text the public CLI
- * uses, and the typed kind its docs give for this refusal.
+ * The CLI has worded this refusal three ways, so there is a fixture for each:
+ * cli-org-access-disabled.jsonl (before 2.1.352), and from 2.1.352
+ * cli-subscription-refused.jsonl (an organisation's plan) and
+ * cli-subscription-refused-personal.jsonl (a personal plan). All are CONSTRUCTED,
+ * not captured: the envelope of cli-not-logged-in.jsonl (a real capture) carrying
+ * the text the public CLI uses, and the typed kind its docs give for this refusal.
  */
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync } from "node:fs";
@@ -23,6 +24,8 @@ const REASON_MAX = 200;
 const REFUSAL =
   "Your organization has disabled Claude subscription access for Claude Code · " +
   "Use an Anthropic API key instead, or ask your admin to enable access";
+const PERSONAL =
+  "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due";
 const WORDINGS = [
   ["before 2.1.352", "cli-org-access-disabled.jsonl", REFUSAL],
   [
@@ -31,6 +34,7 @@ const WORDINGS = [
     "Claude Code can't use your Claude subscription, usually because your organization's payment is past due, " +
       "its plan has ended, or you don't have a seat that includes Claude Code · Ask an owner",
   ],
+  ["2.1.352 on, personal plan", "cli-subscription-refused-personal.jsonl", PERSONAL],
 ] as const;
 const fixture = (name: string) => readFileSync(join(__dirname, "fixtures", name), "utf8");
 
@@ -108,6 +112,16 @@ describe("neighbouring errors are not (#221)", () => {
     ],
     ["a different feature the organisation disabled", errorResult("Your organization has disabled web search")],
     ["a successful answer quoting the refusal", JSON.stringify({ type: "result", is_error: false, result: REFUSAL })],
+    [
+      "a server error quoting the current refusal",
+      errorResult("API Error: 500 while processing the text: Claude Code can't use your Claude subscription", {
+        error: "server_error",
+      }),
+    ],
+    [
+      "a server error quoting the older refusal",
+      errorResult(`API Error: 500 while processing the text: ${REFUSAL}`, { error: "server_error" }),
+    ],
   ])("%s", (_name, line) => {
     expect(parseAuthFailure(line)).toBeUndefined();
   });

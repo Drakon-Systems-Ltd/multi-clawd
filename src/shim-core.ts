@@ -957,8 +957,10 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   // #221: this account's subscription may not be used, so every turn on it is
   // refused. The CLI's wording before 2.1.352, then from it. Neither proves the
   // cause: both have covered an ended plan as well as an organisation's choice.
-  /organi[sz]ation has disabled .{0,40}subscription access/i,
-  /claude code can.?t use your claude subscription/i,
+  // Anchored: the CLI opens its text with the refusal, so one further in is only
+  // quoted by an unrelated error, and the account is healthy.
+  /^your organi[sz]ation has disabled .{0,40}subscription access/i,
+  /^claude code can.?t use your claude subscription/i,
 ];
 
 /** Longest failure-reason snippet persisted to the state file. */
