@@ -974,9 +974,15 @@ const SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
  * May this record be a subscription refusal? Not when the CLI typed it as some
  * other kind of error: its text then only quotes the refusal. A string `error`
  * with spaces in it is message text (see errorRecordTexts), not a typed kind.
+ * Nor when an untyped record has an HTTP status that is not an auth one. An
+ * untyped record with no status and refusal-first text has the same fields as a
+ * genuine refusal result, so it is accepted on purpose.
  */
 function mayRefuseSubscription(r: ErrorRecordShape): boolean {
-  if (typeof r.error !== "string" || !/^\w+$/.test(r.error)) return true;
+  if (typeof r.error !== "string" || !/^\w+$/.test(r.error)) {
+    const status = r.api_error_status;
+    return typeof status !== "number" || status === 401 || status === 403;
+  }
   return r.error === AUTH_FAILED_ERROR_KIND || r.error === ORG_NOT_ALLOWED_ERROR_KIND;
 }
 

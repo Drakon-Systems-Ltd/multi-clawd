@@ -26,6 +26,8 @@ const REFUSAL =
   "Use an Anthropic API key instead, or ask your admin to enable access";
 const PERSONAL =
   "Claude Code can't use your Claude subscription, usually because your plan has ended or a payment is past due";
+const QUOTED =
+  "Claude Code can't use your Claude subscription — that was the text being processed when the server crashed.";
 const WORDINGS = [
   ["before 2.1.352", "cli-org-access-disabled.jsonl", REFUSAL],
   [
@@ -128,13 +130,15 @@ describe("neighbouring errors are not (#221)", () => {
     ],
     [
       "a server error whose text begins with the quoted refusal",
-      errorResult(
-        "Claude Code can't use your Claude subscription — that was the text being processed when the server crashed.",
-        { error: "server_error" },
-      ),
+      errorResult(QUOTED, { error: "server_error" }),
     ],
+    ["an untyped server error whose text begins with the quoted refusal", errorResult(QUOTED, { api_error_status: 500 })],
   ])("%s", (_name, line) => {
     expect(parseAuthFailure(line)).toBeUndefined();
+  });
+
+  test("without a status the same text cannot be told from a refusal, so it is accepted", () => {
+    expect(parseAuthFailure(errorResult(QUOTED, { api_error_status: null }))).toEqual({ reason: QUOTED });
   });
 
   test("the built shim leaves the credential alone on an ordinary rate limit", () => {
