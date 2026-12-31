@@ -137,7 +137,8 @@ describe("neighbouring errors are not (#221)", () => {
     expect(parseAuthFailure(line)).toBeUndefined();
   });
 
-  test.each([QUOTED, ...WORDINGS.map(([, , text]) => `${text.split(" · ")[0]} — that was the text being processed.`)])(
+  const quotes = (joint: string) => WORDINGS.map(([, , text]) => `${text.split(" · ")[0]}${joint}that was the text being processed.`);
+  test.each([QUOTED, ...quotes(" — "), ...quotes("·"), ...quotes("· "), ...quotes(" ·")])(
     "without a status, text that only opens like a refusal is not one: %s",
     (text) => {
       for (const extra of [{}, { api_error_status: null }, { api_error_status: 403 }])

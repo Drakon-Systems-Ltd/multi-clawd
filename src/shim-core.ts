@@ -977,9 +977,9 @@ const SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
  * rewords a refusal, its typed `assistant` record is still recognised.
  */
 const FULL_SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
-  /^your organi[sz]ation has disabled claude subscription access for claude code\.?\s*(·|$)/i,
-  /^claude code can.?t use your claude subscription, usually because your plan has ended or a payment is past due\.?\s*(·|$)/i,
-  /^claude code can.?t use your claude subscription, usually because your organi[sz]ation.?s payment is past due, its plan has ended, or you don.?t have a seat that includes claude code\.?\s*(·|$)/i,
+  /^your organi[sz]ation has disabled claude subscription access for claude code\.?( · |\s*$)/i,
+  /^claude code can.?t use your claude subscription, usually because your plan has ended or a payment is past due\.?( · |\s*$)/i,
+  /^claude code can.?t use your claude subscription, usually because your organi[sz]ation.?s payment is past due, its plan has ended, or you don.?t have a seat that includes claude code\.?( · |\s*$)/i,
 ];
 
 /**
