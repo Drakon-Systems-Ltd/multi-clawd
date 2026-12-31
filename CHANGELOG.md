@@ -6,6 +6,15 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+### Fixed
+- **Refused subscription access is recorded as a credential failure (#221).** When
+  the Claude CLI refuses a turn because the account's Claude subscription cannot
+  be used (access disabled by the organization, no seat, or an ended or past-due
+  plan), the account is now marked `credential_failed`, and later pooled launches
+  choose another account. Before this, nothing was recorded and the account kept
+  being chosen. Both the current CLI wording and the one before 2.1.352 are
+  recognised.
+
 ## [2.7.5] - 2026-12-22
 
 Patch on 2.7.4: adds the limits and aliases for Claude Opus 5.6 and Sonnet 5.6.

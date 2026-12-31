@@ -468,6 +468,8 @@ const LIMIT_TEXT_RE = /reached your (.{1,40}?) limit/i;
 const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
 /** The CLI's typed `error` kind for a dead login. */
 const AUTH_FAILED_ERROR_KIND = "authentication_failed";
+/** The CLI's typed `error` kind for a refused subscription or Console sign-in (#221). */
+const ORG_NOT_ALLOWED_ERROR_KIND = "oauth_org_not_allowed";
 /** The CLI's typed `error` kind for a billing refusal (#126; 2.1.316+ writer). */
 export const BILLING_REFUSAL_ERROR_KIND = "billing_error";
 
@@ -956,6 +958,47 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /unauthori[sz]ed/i,
 ];
 
+/**
+ * #221: this account's subscription may not be used, so every turn on it is
+ * refused. The CLI's wording before 2.1.352, then from it. Neither proves the
+ * cause: both have covered an ended plan as well as an organisation's choice.
+ * Anchored: the CLI opens its text with the refusal, so one further in is only
+ * quoted by an unrelated error, and the account is healthy.
+ */
+const SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^your organi[sz]ation has disabled .{0,40}subscription access/i,
+  /^claude code can.?t use your claude subscription/i,
+];
+
+/**
+ * The same refusals in full, up to the end of the text or the " · " before the
+ * CLI's advice. An untyped record has nothing but its text to go on, so an
+ * unrelated error that only opens like a refusal must not match. If the CLI
+ * rewords a refusal, its typed `assistant` record is still recognised.
+ */
+const FULL_SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^your organi[sz]ation has disabled claude subscription access for claude code\.?( · |\s*$)/i,
+  /^claude code can.?t use your claude subscription, usually because your plan has ended or a payment is past due\.?( · |\s*$)/i,
+  /^claude code can.?t use your claude subscription, usually because your organi[sz]ation.?s payment is past due, its plan has ended, or you don.?t have a seat that includes claude code\.?( · |\s*$)/i,
+];
+
+/**
+ * The refusal wordings that count for this record. None when the CLI typed it as
+ * some other kind of error, or gave an untyped one an HTTP status that is not an
+ * auth one: its text then only quotes the refusal. A string `error` with spaces
+ * in it is message text (see errorRecordTexts), not a typed kind.
+ */
+function subscriptionRefusalPatterns(r: ErrorRecordShape): readonly RegExp[] {
+  if (typeof r.error !== "string" || !/^\w+$/.test(r.error)) {
+    const status = r.api_error_status;
+    const mayBeAuth = typeof status !== "number" || status === 401 || status === 403;
+    return mayBeAuth ? FULL_SUBSCRIPTION_REFUSAL_PATTERNS : [];
+  }
+  return r.error === AUTH_FAILED_ERROR_KIND || r.error === ORG_NOT_ALLOWED_ERROR_KIND
+    ? SUBSCRIPTION_REFUSAL_PATTERNS
+    : [];
+}
+
 /** Longest failure-reason snippet persisted to the state file. */
 const AUTH_REASON_MAX_CHARS = 200;
 
@@ -968,9 +1011,10 @@ const AUTH_REASON_MAX_CHARS = 200;
  */
 export function parseAuthFailure(line: string): { reason: string } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
-  // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
+  // Performance-only: it must cover every wording in AUTH_FAILURE_PATTERNS
+  // and SUBSCRIPTION_REFUSAL_PATTERNS.
   if (
-    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token)/i.test(
+    !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access|your claude subscription)/i.test(
       line,
     )
   ) {
@@ -982,8 +1026,9 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   // whatever its text says — recording it here would send the operator to
   // re-authenticate an account that only needs paying.
   if (r.error === BILLING_REFUSAL_ERROR_KIND) return undefined;
+  const patterns = [...AUTH_FAILURE_PATTERNS, ...subscriptionRefusalPatterns(r)];
   for (const text of errorRecordTexts(r)) {
-    if (AUTH_FAILURE_PATTERNS.some((p) => p.test(text))) {
+    if (patterns.some((p) => p.test(text))) {
       return { reason: text.trim().slice(0, AUTH_REASON_MAX_CHARS) };
     }
   }
@@ -1015,10 +1060,13 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
 // Not recognised here, deliberately (same source):
 //   - `account_on_hold` is emitted only behind a remote feature flag in those
 //     builds, so it cannot be relied on to appear.
-//   - a past-due SUBSCRIPTION ("Claude Code can't use your Claude
-//     subscription, usually because a payment is past due …") is reported
-//     under the kind `oauth_org_not_allowed`, which the CLI also uses for an
-//     organisation that disabled OAuth; the two differ only by wording.
+//   - a refused SUBSCRIPTION ("Claude Code can't use your Claude
+//     subscription, usually because …") is reported under the kind
+//     `oauth_org_not_allowed`. Since 2.1.352 one text covers a past-due or
+//     ended plan, a missing seat and an organisation that disabled access, so
+//     it is recorded as a credential failure (SUBSCRIPTION_REFUSAL_PATTERNS,
+//     #221), not as billing. The kind itself is not matched: a refused Console sign-in
+//     carries it too.
 //   - `api_error: "model_requires_usage_credits"` (kind `rate_limit`, 429):
 //     the model runs on usage credits for this account and they are off or
 //     used up. Model-scoped and reset-bearing — a limit, not an account
