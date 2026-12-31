@@ -468,6 +468,8 @@ const LIMIT_TEXT_RE = /reached your (.{1,40}?) limit/i;
 const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
 /** The CLI's typed `error` kind for a dead login. */
 const AUTH_FAILED_ERROR_KIND = "authentication_failed";
+/** The CLI's typed `error` kind for a refused subscription or Console sign-in (#221). */
+const ORG_NOT_ALLOWED_ERROR_KIND = "oauth_org_not_allowed";
 /** The CLI's typed `error` kind for a billing refusal (#126; 2.1.316+ writer). */
 export const BILLING_REFUSAL_ERROR_KIND = "billing_error";
 
@@ -954,14 +956,29 @@ const AUTH_FAILURE_PATTERNS: readonly RegExp[] = [
   /please run \/login/i,
   /not logged in/i,
   /unauthori[sz]ed/i,
-  // #221: this account's subscription may not be used, so every turn on it is
-  // refused. The CLI's wording before 2.1.352, then from it. Neither proves the
-  // cause: both have covered an ended plan as well as an organisation's choice.
-  // Anchored: the CLI opens its text with the refusal, so one further in is only
-  // quoted by an unrelated error, and the account is healthy.
+];
+
+/**
+ * #221: this account's subscription may not be used, so every turn on it is
+ * refused. The CLI's wording before 2.1.352, then from it. Neither proves the
+ * cause: both have covered an ended plan as well as an organisation's choice.
+ * Anchored: the CLI opens its text with the refusal, so one further in is only
+ * quoted by an unrelated error, and the account is healthy.
+ */
+const SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
   /^your organi[sz]ation has disabled .{0,40}subscription access/i,
   /^claude code can.?t use your claude subscription/i,
 ];
+
+/**
+ * May this record be a subscription refusal? Not when the CLI typed it as some
+ * other kind of error: its text then only quotes the refusal. A string `error`
+ * with spaces in it is message text (see errorRecordTexts), not a typed kind.
+ */
+function mayRefuseSubscription(r: ErrorRecordShape): boolean {
+  if (typeof r.error !== "string" || !/^\w+$/.test(r.error)) return true;
+  return r.error === AUTH_FAILED_ERROR_KIND || r.error === ORG_NOT_ALLOWED_ERROR_KIND;
+}
 
 /** Longest failure-reason snippet persisted to the state file. */
 const AUTH_REASON_MAX_CHARS = 200;
@@ -975,7 +992,8 @@ const AUTH_REASON_MAX_CHARS = 200;
  */
 export function parseAuthFailure(line: string): { reason: string } | undefined {
   // Cheap pre-filter before JSON.parse, mirroring the other line parsers.
-  // Performance-only: it must cover every AUTH_FAILURE_PATTERNS wording.
+  // Performance-only: it must cover every wording in AUTH_FAILURE_PATTERNS
+  // and SUBSCRIPTION_REFUSAL_PATTERNS.
   if (
     !/(authenticat|oauth|logged in|\/login|unauthori|api key|access token|bearer token|subscription access|your claude subscription)/i.test(
       line,
@@ -989,8 +1007,11 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   // whatever its text says — recording it here would send the operator to
   // re-authenticate an account that only needs paying.
   if (r.error === BILLING_REFUSAL_ERROR_KIND) return undefined;
+  const patterns = mayRefuseSubscription(r)
+    ? [...AUTH_FAILURE_PATTERNS, ...SUBSCRIPTION_REFUSAL_PATTERNS]
+    : AUTH_FAILURE_PATTERNS;
   for (const text of errorRecordTexts(r)) {
-    if (AUTH_FAILURE_PATTERNS.some((p) => p.test(text))) {
+    if (patterns.some((p) => p.test(text))) {
       return { reason: text.trim().slice(0, AUTH_REASON_MAX_CHARS) };
     }
   }
@@ -1026,8 +1047,8 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
 //     subscription, usually because …") is reported under the kind
 //     `oauth_org_not_allowed`. Since 2.1.352 one text covers a past-due or
 //     ended plan, a missing seat and an organisation that disabled access, so
-//     it is recorded as a credential failure (AUTH_FAILURE_PATTERNS, #221), not
-//     as billing. The kind itself is not matched: a refused Console sign-in
+//     it is recorded as a credential failure (SUBSCRIPTION_REFUSAL_PATTERNS,
+//     #221), not as billing. The kind itself is not matched: a refused Console sign-in
 //     carries it too.
 //   - `api_error: "model_requires_usage_credits"` (kind `rate_limit`, 429):
 //     the model runs on usage credits for this account and they are off or

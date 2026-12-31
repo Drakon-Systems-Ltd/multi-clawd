@@ -82,6 +82,10 @@ describe.each(WORDINGS)("refused subscription access is a credential failure (#2
     expect(parseAuthFailure(errorResult(bare))).toEqual({ reason: bare });
   });
 
+  test("it is recognised when the error field holds the text itself, not a typed kind", () => {
+    expect(parseAuthFailure(JSON.stringify({ type: "error", error: text }))?.reason.startsWith(text)).toBe(true);
+  });
+
   test("the built shim records it, forwards the output unchanged, and the pool leaves the account", () => {
     const stdout = fixture(file);
     const { res, state } = runShim(stdout, 1);
@@ -121,6 +125,13 @@ describe("neighbouring errors are not (#221)", () => {
     [
       "a server error quoting the older refusal",
       errorResult(`API Error: 500 while processing the text: ${REFUSAL}`, { error: "server_error" }),
+    ],
+    [
+      "a server error whose text begins with the quoted refusal",
+      errorResult(
+        "Claude Code can't use your Claude subscription — that was the text being processed when the server crashed.",
+        { error: "server_error" },
+      ),
     ],
   ])("%s", (_name, line) => {
     expect(parseAuthFailure(line)).toBeUndefined();
