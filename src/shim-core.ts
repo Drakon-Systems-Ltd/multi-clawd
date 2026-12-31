@@ -971,19 +971,32 @@ const SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
 ];
 
 /**
- * May this record be a subscription refusal? Not when the CLI typed it as some
- * other kind of error: its text then only quotes the refusal. A string `error`
- * with spaces in it is message text (see errorRecordTexts), not a typed kind.
- * Nor when an untyped record has an HTTP status that is not an auth one. An
- * untyped record with no status and refusal-first text has the same fields as a
- * genuine refusal result, so it is accepted on purpose.
+ * The same refusals in full, up to the end of the text or the " · " before the
+ * CLI's advice. An untyped record has nothing but its text to go on, so an
+ * unrelated error that only opens like a refusal must not match. If the CLI
+ * rewords a refusal, its typed `assistant` record is still recognised.
  */
-function mayRefuseSubscription(r: ErrorRecordShape): boolean {
+const FULL_SUBSCRIPTION_REFUSAL_PATTERNS: readonly RegExp[] = [
+  /^your organi[sz]ation has disabled claude subscription access for claude code\.?\s*(·|$)/i,
+  /^claude code can.?t use your claude subscription, usually because your plan has ended or a payment is past due\.?\s*(·|$)/i,
+  /^claude code can.?t use your claude subscription, usually because your organi[sz]ation.?s payment is past due, its plan has ended, or you don.?t have a seat that includes claude code\.?\s*(·|$)/i,
+];
+
+/**
+ * The refusal wordings that count for this record. None when the CLI typed it as
+ * some other kind of error, or gave an untyped one an HTTP status that is not an
+ * auth one: its text then only quotes the refusal. A string `error` with spaces
+ * in it is message text (see errorRecordTexts), not a typed kind.
+ */
+function subscriptionRefusalPatterns(r: ErrorRecordShape): readonly RegExp[] {
   if (typeof r.error !== "string" || !/^\w+$/.test(r.error)) {
     const status = r.api_error_status;
-    return typeof status !== "number" || status === 401 || status === 403;
+    const mayBeAuth = typeof status !== "number" || status === 401 || status === 403;
+    return mayBeAuth ? FULL_SUBSCRIPTION_REFUSAL_PATTERNS : [];
   }
-  return r.error === AUTH_FAILED_ERROR_KIND || r.error === ORG_NOT_ALLOWED_ERROR_KIND;
+  return r.error === AUTH_FAILED_ERROR_KIND || r.error === ORG_NOT_ALLOWED_ERROR_KIND
+    ? SUBSCRIPTION_REFUSAL_PATTERNS
+    : [];
 }
 
 /** Longest failure-reason snippet persisted to the state file. */
@@ -1013,9 +1026,7 @@ export function parseAuthFailure(line: string): { reason: string } | undefined {
   // whatever its text says — recording it here would send the operator to
   // re-authenticate an account that only needs paying.
   if (r.error === BILLING_REFUSAL_ERROR_KIND) return undefined;
-  const patterns = mayRefuseSubscription(r)
-    ? [...AUTH_FAILURE_PATTERNS, ...SUBSCRIPTION_REFUSAL_PATTERNS]
-    : AUTH_FAILURE_PATTERNS;
+  const patterns = [...AUTH_FAILURE_PATTERNS, ...subscriptionRefusalPatterns(r)];
   for (const text of errorRecordTexts(r)) {
     if (patterns.some((p) => p.test(text))) {
       return { reason: text.trim().slice(0, AUTH_REASON_MAX_CHARS) };

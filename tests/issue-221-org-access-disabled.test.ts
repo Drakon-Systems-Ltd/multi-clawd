@@ -137,8 +137,18 @@ describe("neighbouring errors are not (#221)", () => {
     expect(parseAuthFailure(line)).toBeUndefined();
   });
 
-  test("without a status the same text cannot be told from a refusal, so it is accepted", () => {
-    expect(parseAuthFailure(errorResult(QUOTED, { api_error_status: null }))).toEqual({ reason: QUOTED });
+  test.each([QUOTED, ...WORDINGS.map(([, , text]) => `${text.split(" · ")[0]} — that was the text being processed.`)])(
+    "without a status, text that only opens like a refusal is not one: %s",
+    (text) => {
+      for (const extra of [{}, { api_error_status: null }, { api_error_status: 403 }])
+        expect(parseAuthFailure(errorResult(text, extra))).toBeUndefined();
+    },
+  );
+
+  test("an auth status keeps an untyped refusal; the typed kind also covers a reworded one", () => {
+    for (const status of [401, 403])
+      expect(parseAuthFailure(errorResult(PERSONAL, { api_error_status: status }))).toEqual({ reason: PERSONAL });
+    expect(parseAuthFailure(errorResult(QUOTED, { error: "oauth_org_not_allowed" }))).toEqual({ reason: QUOTED });
   });
 
   test("the built shim leaves the credential alone on an ordinary rate limit", () => {
