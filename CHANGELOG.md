@@ -6,6 +6,10 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+## [2.7.6] - 2027-01-01
+
+Patch on 2.7.5: two account failover fixes (#221, #222).
+
 ### Fixed
 - **Refused subscription access is recorded as a credential failure (#221).** When
   the Claude CLI refuses a turn because the account's Claude subscription cannot
