@@ -19,9 +19,9 @@ Patch on 2.7.5: two account failover fixes (#221, #222).
   being chosen. Both the current CLI wording and the one before 2.1.352 are
   recognised.
 - **"You've hit your 5-hour limit" and "You've hit your weekly limit" are
-  recognised as limits (#222).** Only the "reached your ... limit" wording was,
-  so an account refused with the newer wording was not parked and the turn was
-  not retried on another account. A 5-hour (or session) refusal now takes its
+  recognised as limits (#222).** Only the "reached your ... limit" wording was
+  read from the text, so a refusal with the newer wording and without the CLI's
+  typed limit marker did not park the account or retry the turn on another one. A 5-hour (or session) refusal now takes its
   reset time only from the 5-hour window, so it no longer parks the account
   until the weekly reset.
 
