@@ -726,7 +726,12 @@ export function limitResetsAt(
   const newest = (...keys: string[]) =>
     live.filter(([key]) => keys.includes(key)).sort(([, a], [, b]) => b.seenAt - a.seenAt)[0]?.[1].resetsAt;
   if (FIVE_HOUR_LIMIT_NAME_RE.test(displayName.trim())) return newest("five_hour", "usage:five_hour");
-  if (displayName.trim().toLowerCase() === "weekly") return newest("seven_day", "usage:seven_day");
+  if (displayName.trim().toLowerCase() === "weekly") {
+    return (
+      newest("seven_day", "usage:seven_day") ??
+      newest("seven_day_overage_included", "usage:seven_day_overage_included")
+    );
+  }
   return live.find(([key]) => key.includes("seven_day"))?.[1].resetsAt;
 }
 

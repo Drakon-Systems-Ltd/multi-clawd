@@ -110,6 +110,11 @@ describe("limitResetsAt: weekly wording takes the account-wide window (#222)", (
     const windows = { seven_day_sonnet: at(100, 9), seven_day: at(400_000, 1), "usage:seven_day": at(500_000, 2) };
     expect(limitResetsAt(windows, "weekly", NOW)).toBe(NOW + 500_000);
     expect(limitResetsAt({ seven_day_sonnet: at(100, 9) }, "weekly", NOW)).toBeUndefined();
+    // The other account-wide weekly key still counts when it is the only one.
+    expect(limitResetsAt({ seven_day_overage_included: at(600_000, 1) }, "weekly", NOW)).toBe(NOW + 600_000);
+    expect(limitResetsAt({ seven_day_overage_included: at(600_000, 9), seven_day: at(400_000, 1) }, "weekly", NOW)).toBe(
+      NOW + 400_000,
+    );
   });
 });
 
