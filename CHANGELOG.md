@@ -6,6 +6,10 @@ versioning from v1.0.
 
 ## [Unreleased]
 
+## [2.7.6] - 2027-01-01
+
+Patch on 2.7.5: two account failover fixes (#221, #222).
+
 ### Fixed
 - **Refused subscription access is recorded as a credential failure (#221).** When
   the Claude CLI refuses a turn because the account's Claude subscription cannot
@@ -15,11 +19,11 @@ versioning from v1.0.
   being chosen. Both the current CLI wording and the one before 2.1.352 are
   recognised.
 - **"You've hit your 5-hour limit" and "You've hit your weekly limit" are
-  recognised as limits (#222).** Only the "reached your ... limit" wording was,
-  so an account refused with the newer wording was not parked and the turn was
-  not retried on another account. A 5-hour (or session) refusal now takes its
-  reset time only from the 5-hour window, so it no longer parks the account
-  until the weekly reset.
+  recognised as limits (#222).** Only the "reached your ... limit" wording was
+  read from the text, so a refusal with the newer wording and without the CLI's
+  typed limit marker was not recorded as a limit, and the account could be
+  chosen again. A 5-hour (or session) refusal now takes its reset time only from
+  the 5-hour window, so it no longer parks the account until the weekly reset.
 
 ## [2.7.5] - 2026-12-22
 
