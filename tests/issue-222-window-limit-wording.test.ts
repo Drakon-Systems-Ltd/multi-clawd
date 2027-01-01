@@ -43,6 +43,7 @@ describe("parseModelLimitError: window wordings (#222)", () => {
     [FIVE_HOUR, "5-hour"],
     [WEEKLY, "weekly"],
     ["You’ve hit your weekly limit", "weekly"],
+    ["You've hit your session limit", "session"],
   ])("%s", (text, displayName) => {
     for (const line of [errorResult(text), errorNotice(text)]) {
       expect(parseModelLimitError(line)).toEqual({ displayName });
@@ -61,6 +62,12 @@ describe("parseModelLimitError: window wordings (#222)", () => {
     ]) {
       expect(parseModelLimitError(line)).toBeUndefined();
       expect(markForwardedLimitLine(line)).toBe(line);
+    }
+  });
+
+  test("other limits worded the same way stay unrecorded: no window here has their reset", () => {
+    for (const name of ["monthly spend", "fast", "usage"]) {
+      expect(parseModelLimitError(errorResult(`You've hit your ${name} limit`))).toBeUndefined();
     }
   });
 

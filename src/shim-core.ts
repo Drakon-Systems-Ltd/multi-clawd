@@ -464,11 +464,13 @@ export function limitFamilyFor(displayName: string, modelId: string): string | u
 
 /**
  * The CLI's two wordings for a spent limit: "You've reached your Fable 5
- * limit" and "You've hit your weekly limit" (#222). The second is anchored on
- * its subject so that advice such as "before you hit your context limit" in
- * some other error is not read as a refusal.
+ * limit" and "You've hit your weekly limit" (#222). The second is accepted for
+ * the usage windows only. The CLI says "You've hit your …" of other things too
+ * (a monthly spend limit, the fast-mode limit) which have no window recorded
+ * here, and a weekly reset borrowed for them would bench the account for days.
  */
-const LIMIT_TEXT_RE = /(?:reached|you(?:['’]ve| have) hit) your (.{1,40}?) limit/i;
+const LIMIT_TEXT_RE =
+  /reached your (.{1,40}?) limit|you(?:['’]ve| have) hit your ((?:5|five)[ -]hour|session|weekly) limit/i;
 
 /** Names the CLI gives the 5-hour window. Every other name is not this window. */
 const FIVE_HOUR_LIMIT_NAME_RE = /^(?:(?:5|five)[ -]hour|session)$/i;
@@ -692,7 +694,7 @@ export function parseModelLimitError(line: string): { displayName: string } | un
   if (!r || !isErrorRecord(r)) return undefined;
   for (const text of errorRecordTexts(r)) {
     const match = LIMIT_TEXT_RE.exec(text);
-    if (match) return { displayName: match[1].trim() };
+    if (match) return { displayName: (match[1] ?? match[2]).trim() };
   }
   // #68: the CLI's TYPED marker for a spent window (`api_error:
   // "usage_limit_reached"`, 2.1.306 writer) is a limit whatever the wording —
