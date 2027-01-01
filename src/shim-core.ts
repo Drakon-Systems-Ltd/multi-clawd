@@ -462,10 +462,21 @@ export function limitFamilyFor(displayName: string, modelId: string): string | u
   return displayName.trim().toLowerCase() === family ? family : undefined;
 }
 
-const LIMIT_TEXT_RE = /reached your (.{1,40}?) limit/i;
+/**
+ * The CLI's two wordings for a spent limit: "You've reached your Fable 5
+ * limit" and "You've hit your weekly limit" (#222). The second is accepted for
+ * the usage windows only. The CLI says "You've hit your …" of other things too
+ * (a monthly spend limit, the fast-mode limit) which have no window recorded
+ * here, and a weekly reset borrowed for them would bench the account for days.
+ */
+const LIMIT_TEXT_RE =
+  /reached your (.{1,40}?) limit|you(?:['’]ve| have) hit your ((?:5|five)[ -]hour|session|weekly) limit/i;
+
+/** Names the CLI gives the 5-hour window. Every other name is not this window. */
+const FIVE_HOUR_LIMIT_NAME_RE = /^(?:(?:5|five)[ -]hour|session)$/i;
 
 /** The CLI's typed `api_error` for a spent subscription window (2.1.306 writer). */
-const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
+export const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
 /** The CLI's typed `error` kind for a dead login. */
 const AUTH_FAILED_ERROR_KIND = "authentication_failed";
 /** The CLI's typed `error` kind for a refused subscription or Console sign-in (#221). */
@@ -561,7 +572,8 @@ function errorRecordTexts(r: ErrorRecordShape): string[] {
 //   429 that is NOT a spent window: "API Error: Server is temporarily limiting
 //        requests (not your usage limit) · …" or "API Error: Request rejected
 //        (429) · …"                                                  (kind rate_limit)
-//   429 spent window: "You've reached your <model> limit. …"        (kind rate_limit,
+//   429 spent window: "You've reached your <model> limit. …" or "You've hit
+//        your <window> limit · …"                                    (kind rate_limit,
 //        api_error "usage_limit_reached") — handled by parseModelLimitError.
 //
 // The platform's public error table (https://platform.claude.com/docs/en/api/errors)
@@ -667,15 +679,22 @@ export function parseApiRetryNotice(line: string): { retryDelayMs: number } | un
  * switch models."). Only genuine error records count — successful results
  * quoting limit text must not trigger. Returns the display name so the shim
  * can cross-check; the authoritative model id comes from the shim's own argv.
+ *
+ * The name may be a window ("5-hour", "weekly") rather than a model (#222).
+ * Such a refusal is recorded like any other, against the launched model, and
+ * is never widened to a family. That the window is spent for every model is
+ * asserted by the CLI's own `rate_limit_event` for it, which the health reader
+ * already treats as account-wide. What the name does decide is the reset: see
+ * limitResetsAt.
  */
 export function parseModelLimitError(line: string): { displayName: string } | undefined {
   // Cheap pre-filter, performance only: must cover both recognised shapes.
-  if (!/(reached your |usage_limit_reached)/i.test(line)) return undefined;
+  if (!/((?:reached|hit) your |usage_limit_reached)/i.test(line)) return undefined;
   const r = parseRecord(line);
   if (!r || !isErrorRecord(r)) return undefined;
   for (const text of errorRecordTexts(r)) {
     const match = LIMIT_TEXT_RE.exec(text);
-    if (match) return { displayName: match[1].trim() };
+    if (match) return { displayName: (match[1] ?? match[2]).trim() };
   }
   // #68: the CLI's TYPED marker for a spent window (`api_error:
   // "usage_limit_reached"`, 2.1.306 writer) is a limit whatever the wording —
@@ -684,6 +703,36 @@ export function parseModelLimitError(line: string): { displayName: string } | un
   // model (limitFamilyFor never widens an unknown name to a family).
   if (r.api_error === USAGE_LIMIT_API_ERROR) return { displayName: USAGE_LIMIT_API_ERROR };
   return undefined;
+}
+
+/**
+ * Best-effort reset time (epoch seconds) for a reactive limit refusal, taken
+ * from a window already recorded for this account. Undefined leaves the
+ * reader's TTL to govern.
+ *
+ * A refusal naming the 5-hour window takes only that window's reset, from
+ * whichever source (CLI event or usage poll) saw it last: borrowing the weekly
+ * one would bench the account for days (#222). "weekly" takes only the
+ * account-wide weekly window, newest record first, never a model-scoped one.
+ * Everything else (a model name, an unrecognised name) takes a weekly reset,
+ * because Anthropic's model caps are weekly.
+ */
+export function limitResetsAt(
+  windows: Record<string, WindowHealth>,
+  displayName: string,
+  nowS: number,
+): number | undefined {
+  const live = Object.entries(windows).filter(([, w]) => typeof w.resetsAt === "number" && w.resetsAt > nowS);
+  const newest = (...keys: string[]) =>
+    live.filter(([key]) => keys.includes(key)).sort(([, a], [, b]) => b.seenAt - a.seenAt)[0]?.[1].resetsAt;
+  if (FIVE_HOUR_LIMIT_NAME_RE.test(displayName.trim())) return newest("five_hour", "usage:five_hour");
+  if (displayName.trim().toLowerCase() === "weekly") {
+    return (
+      newest("seven_day", "usage:seven_day") ??
+      newest("seven_day_overage_included", "usage:seven_day_overage_included")
+    );
+  }
+  return live.find(([key]) => key.includes("seven_day"))?.[1].resetsAt;
 }
 
 // ── a forwarded model limit must still read as a rate limit (#97) ───────────

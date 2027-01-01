@@ -51,6 +51,8 @@ import {
   createForwardWriter,
   createLineScanner,
   limitFamilyFor,
+  limitResetsAt,
+  USAGE_LIMIT_API_ERROR,
   parseAuthFailure,
   parseBillingRefusal,
   parseRateLimitEvent,
@@ -341,22 +343,6 @@ function effectiveModelId(): string | undefined {
 }
 
 /**
- * Best-effort reset time for a reactive model-limit hit: Anthropic's model
- * caps are weekly, so if this account already has a fresh weekly window with
- * a future reset, reuse it; otherwise leave unset and let the reader's TTL
- * govern.
- */
-function guessLimitResetsAt(): number | undefined {
-  const nowS = Date.now() / 1000;
-  for (const [key, w] of Object.entries(state.windows)) {
-    if (key.includes("seven_day") && typeof w.resetsAt === "number" && w.resetsAt > nowS) {
-      return w.resetsAt;
-    }
-  }
-  return undefined;
-}
-
-/**
  * Whether this launch produced a definitive auth failure (#8). Drives both the
  * recorded exclusion and the decision NOT to write a success-clear at exit.
  */
@@ -398,14 +384,18 @@ function observeLine(line: string): void {
     // then the error result — and both now parse as the limit (#68). Record
     // each distinct wording (the result may name the family where the typed
     // notice did not) but not the same one twice.
-    if (limitHit && limitHit.displayName !== recordedLimitDisplayName) {
+    // A later record carrying only the typed marker says less than the one
+    // already recorded, and must not replace its reset (#222).
+    const saysLess = limitHit?.displayName === USAGE_LIMIT_API_ERROR && recordedLimitDisplayName !== undefined;
+    if (limitHit && !saysLess && limitHit.displayName !== recordedLimitDisplayName) {
       recordedLimitDisplayName = limitHit.displayName;
       sawModelLimit = true;
       const model = effectiveModelId();
       if (model) {
         // A refusal that names the family, not a version, covers the family.
         const family = limitFamilyFor(limitHit.displayName, model);
-        state = recordModelLimit(state, model, Date.now(), guessLimitResetsAt(), family);
+        const resetsAt = limitResetsAt(state.windows, limitHit.displayName, Date.now() / 1000);
+        state = recordModelLimit(state, model, Date.now(), resetsAt, family);
         persistState();
         process.stderr.write(
           `[multi-clawd shim] model limit hit recorded: ${model} (reported as "${limitHit.displayName}"` +
