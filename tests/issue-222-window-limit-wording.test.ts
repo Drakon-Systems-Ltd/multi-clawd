@@ -102,6 +102,17 @@ describe("limitResetsAt: the reset comes from the window the wording names (#222
   });
 });
 
+describe("limitResetsAt: weekly wording takes the account-wide window (#222)", () => {
+  const NOW = 1_000_000;
+  const at = (offset: number, seenAt: number) => ({ status: "allowed", resetsAt: NOW + offset, seenAt });
+
+  test("a model-scoped weekly window is not borrowed, and the newest record wins", () => {
+    const windows = { seven_day_sonnet: at(100, 9), seven_day: at(400_000, 1), "usage:seven_day": at(500_000, 2) };
+    expect(limitResetsAt(windows, "weekly", NOW)).toBe(NOW + 500_000);
+    expect(limitResetsAt({ seven_day_sonnet: at(100, 9) }, "weekly", NOW)).toBeUndefined();
+  });
+});
+
 describe("shim end to end (#222)", () => {
   /** Stand-in CLI: claw1 replays `lines`, the sibling serves the turn. */
   function run(lines: string[], withSibling: boolean) {
@@ -148,6 +159,19 @@ describe("shim end to end (#222)", () => {
     expect(res.stdout).not.toContain("hit your");
     expect(windows[WINDOW_KEY]).toMatchObject({ status: "rejected", resetsAt });
     expect(windows[WINDOW_KEY].family).toBeUndefined();
+  });
+
+  test("a later notice carrying only the typed marker keeps the 5-hour reset", () => {
+    const generic = JSON.stringify({
+      type: "result",
+      subtype: "success",
+      is_error: true,
+      api_error_status: 429,
+      api_error: "usage_limit_reached",
+      result: "API Error: x",
+    });
+    const { res, windows } = run([...events, errorNotice(FIVE_HOUR), generic], false);
+    expect(windows[WINDOW_KEY], childOutput(res)).toMatchObject({ status: "rejected", resetsAt: fiveHourReset });
   });
 
   test("5-hour refusal with only weekly telemetry records no reset", () => {

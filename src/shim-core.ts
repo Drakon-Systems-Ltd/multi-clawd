@@ -476,7 +476,7 @@ const LIMIT_TEXT_RE =
 const FIVE_HOUR_LIMIT_NAME_RE = /^(?:(?:5|five)[ -]hour|session)$/i;
 
 /** The CLI's typed `api_error` for a spent subscription window (2.1.306 writer). */
-const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
+export const USAGE_LIMIT_API_ERROR = "usage_limit_reached";
 /** The CLI's typed `error` kind for a dead login. */
 const AUTH_FAILED_ERROR_KIND = "authentication_failed";
 /** The CLI's typed `error` kind for a refused subscription or Console sign-in (#221). */
@@ -712,9 +712,10 @@ export function parseModelLimitError(line: string): { displayName: string } | un
  *
  * A refusal naming the 5-hour window takes only that window's reset, from
  * whichever source (CLI event or usage poll) saw it last: borrowing the weekly
- * one would bench the account for days (#222). Everything else ("weekly", a
- * model name, an unrecognised name) takes only the weekly reset, because
- * Anthropic's model caps are weekly.
+ * one would bench the account for days (#222). "weekly" takes only the
+ * account-wide weekly window, newest record first, never a model-scoped one.
+ * Everything else (a model name, an unrecognised name) takes a weekly reset,
+ * because Anthropic's model caps are weekly.
  */
 export function limitResetsAt(
   windows: Record<string, WindowHealth>,
@@ -722,11 +723,10 @@ export function limitResetsAt(
   nowS: number,
 ): number | undefined {
   const live = Object.entries(windows).filter(([, w]) => typeof w.resetsAt === "number" && w.resetsAt > nowS);
-  if (FIVE_HOUR_LIMIT_NAME_RE.test(displayName.trim())) {
-    return live
-      .filter(([key]) => key === "five_hour" || key === "usage:five_hour")
-      .sort(([, a], [, b]) => b.seenAt - a.seenAt)[0]?.[1].resetsAt;
-  }
+  const newest = (...keys: string[]) =>
+    live.filter(([key]) => keys.includes(key)).sort(([, a], [, b]) => b.seenAt - a.seenAt)[0]?.[1].resetsAt;
+  if (FIVE_HOUR_LIMIT_NAME_RE.test(displayName.trim())) return newest("five_hour", "usage:five_hour");
+  if (displayName.trim().toLowerCase() === "weekly") return newest("seven_day", "usage:seven_day");
   return live.find(([key]) => key.includes("seven_day"))?.[1].resetsAt;
 }
 

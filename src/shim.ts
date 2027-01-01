@@ -52,6 +52,7 @@ import {
   createLineScanner,
   limitFamilyFor,
   limitResetsAt,
+  USAGE_LIMIT_API_ERROR,
   parseAuthFailure,
   parseBillingRefusal,
   parseRateLimitEvent,
@@ -383,7 +384,10 @@ function observeLine(line: string): void {
     // then the error result — and both now parse as the limit (#68). Record
     // each distinct wording (the result may name the family where the typed
     // notice did not) but not the same one twice.
-    if (limitHit && limitHit.displayName !== recordedLimitDisplayName) {
+    // A later record carrying only the typed marker says less than the one
+    // already recorded, and must not replace its reset (#222).
+    const saysLess = limitHit?.displayName === USAGE_LIMIT_API_ERROR && recordedLimitDisplayName !== undefined;
+    if (limitHit && !saysLess && limitHit.displayName !== recordedLimitDisplayName) {
       recordedLimitDisplayName = limitHit.displayName;
       sawModelLimit = true;
       const model = effectiveModelId();
